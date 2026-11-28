@@ -424,9 +424,13 @@ class CollabService:
     # ================================================================ consultas no Manager
 
     def _ok(self, resp: Response) -> dict[str, Any]:
+        """Corpo de uma resposta ``ok``; recusa com a mensagem, o status e o HTTP."""
         if not resp.ok:
-            raise RefusedError(f"Manager: {resp.body.get('message') or resp.status} "
-                               f"(HTTP {resp.http_status})")
+            # mesmo formato das recusas de identidade e administração (ManagerRefused);
+            # sem ``status`` no corpo (resposta fora do protocolo), só o HTTP
+            where = (f"{resp.status}, HTTP {resp.http_status}" if "status" in resp.body
+                     else f"HTTP {resp.http_status}")
+            raise RefusedError(f"Manager: {resp.message} ({where})")
         return resp.body
 
     def history(self, limit: int = 20, binding_id: str | None = None) -> list[dict[str, Any]]:
