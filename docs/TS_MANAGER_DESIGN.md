@@ -16,7 +16,7 @@ Um sistema de colaboração para desenvolvedores de OTServ (Canary/TFS), no esti
 | Componente | Função | Stack sugerida |
 |---|---|---|
 | **TS Client** | App desktop único para usuários e admins: identidade, dependências, pasta local, sessões de sync, publicação e importação de mudanças. | Python + PySide6; CLI reutilizável para desenvolvimento e automação (Typer, se útil). |
-| **TS Manager Server** | API de autenticação, autorização, cadastro de dispositivos, configuração de projetos, integração de alterações e auditoria. | Python/FastAPI, SQLite, SQLAlchemy, Alembic; Git interno para revisões e merges. |
+| **TS Manager Server** | API de autenticação, autorização, cadastro de dispositivos, configuração de projetos, integração de alterações e auditoria. | Python/FastAPI, SQLite (`sqlite3` da stdlib, migrations em SQL); Git interno para revisões e merges. |
 | **Transporte** | O Mutagen roda em cada PC, instala seu agente remoto via SSH e faz a sincronização diferencial. A API é o plano de controle, não o transporte dos arquivos. | Mutagen + OpenSSH. |
 | **Deploy** | Serviço no servidor e binário desktop distribuível. | systemd, HTTPS via Caddy ou Nginx, SSH com usuários sem privilégios; PyInstaller em etapa posterior. |
 
