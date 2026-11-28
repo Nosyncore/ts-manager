@@ -19,8 +19,12 @@ O script cria o banco (``migrate``), inicializa o projeto a partir de
 Cada dispositivo tem a própria chave Ed25519 no seu ``home``. As pastas de trabalho não
 existem: cada PC as cria com ``tsm bind`` (vínculo + ``init``), com o Manager no ar.
 
+Com ``--manager-only`` o script para depois da r1: cria só ``manager.json``, o banco e o
+projeto, sem cadastros e sem subir o Manager, e imprime a sequência da demo de identidade
+(bootstrap, convite, cadastro, aprovação, conexão e revogação) para executar à mão.
+
 ``--reset`` apaga um ambiente criado antes por este script (identificado por marcador),
-depois de encerrar as sessões do Mutagen de cada ``home``.
+depois de encerrar as sessões do Mutagen de cada ``home``. Vale para os dois modos.
 """
 
 from __future__ import annotations
@@ -89,7 +93,8 @@ def enroll(root: Path, pc: str, url: str, code: str, name: str) -> dict:
                           name, "--device-name", f"{pc} da demo", "--json"))
 
 
-def create(root: Path, port: int) -> None:
+def create_manager(root: Path) -> None:
+    """Marcador, ``manager.json``, banco migrado e projeto ``demo`` em r1."""
     root.mkdir(parents=True)
     (root / MARKER).write_text("criado por scripts/collab_local_setup.py\n", encoding="utf-8")
     (root / "manager.json").write_text(json.dumps({
@@ -99,6 +104,10 @@ def create(root: Path, port: int) -> None:
     }, indent=2), encoding="utf-8")
     manager(root, "migrate")
     manager(root, "init-project", "--project", "demo", "--from", str(DEMO))
+
+
+def create(root: Path, port: int) -> None:
+    create_manager(root)
     url = f"http://127.0.0.1:{port}"
     log = open(root / "setup-serve.log", "wb")  # noqa: SIM115 - fechado abaixo
     proc = subprocess.Popen([sys.executable, "-m", "tsm_manager", "serve", "--config",
@@ -124,11 +133,60 @@ def create(root: Path, port: int) -> None:
         log.close()
 
 
+def identity_demo(rel: Path | str, port: int) -> list[str]:
+    """Sequência da demo de identidade, com o código de saída esperado nos comentários."""
+    mgr = r".venv\Scripts\tsm-manager"
+    cfg = rf"--config {rel}\manager.json"
+    url = f"http://127.0.0.1:{port}"
+    adm, a, b = (rf".venv\Scripts\tsm --home {rel}\{pc}\home" for pc in PCS)
+    work_a, work_b = rf"{rel}\pcA\work", rf"{rel}\pcB\work"
+    return [
+        "# bootstrap (Manager em outro terminal)",
+        f"{mgr} serve {cfg} --port {port}",
+        f"{mgr} bootstrap-admin --project demo {cfg}   # mostra o convite",
+        f"{adm} enroll --manager {url} --invite <convite> --name Admin --device-name admin",
+        f"{adm} whoami   # pending (0)",
+        f"{mgr} requests list {cfg}",
+        f"{mgr} requests approve <dispositivo> --fingerprint <SHA256:...> {cfg}",
+        "# convite e cadastro de A e de B",
+        f"{adm} admin invite create --project demo",
+        f'{a} enroll --manager {url} --invite <convite> --name "Dev A" --device-name pcA',
+        f"{a} bind --project demo --local {work_a}   # pendente (6)",
+        f"{adm} admin requests list",
+        f"{adm} admin requests approve <dispositivo> --fingerprint <outro SHA256:...>   # (3)",
+        f"{adm} admin requests approve <dispositivo> --fingerprint <SHA256:...>   # (0)",
+        f"{adm} admin invite create --project demo",
+        f'{b} enroll --manager {url} --invite <convite> --name "Dev B" --device-name pcB',
+        f"{adm} admin requests approve <dispositivo> --fingerprint <SHA256:...>",
+        "# conexão",
+        f"{a} bind --project demo --local {work_a}   # vínculo + init (0)",
+        f"{b} bind --project demo --local {work_b}",
+        f"{a} status",
+        rf"# editar {work_a}\data\scripts\spells.lua",
+        f'{a} publish --all -m "mana"',
+        f"{a} history",
+        f"{b} pull   # traz a r2",
+        "# revogação de A",
+        f"{adm} admin devices list",
+        f"{adm} admin devices revoke <dispositivo de A>",
+        f"{a} whoami   # (6)",
+        f"{a} status   # (6)",
+        rf"# editar de novo {work_a}\data\scripts\spells.lua",
+        f"{a} publish --all   # (6)",
+        f"{adm} admin devices list   # A revogado",
+        f"{mgr} verify {cfg}",
+        f"{a} teardown --stop-daemon",
+        f"{b} teardown --stop-daemon",
+    ]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default=str(REPO_ROOT / ".collab"))
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--reset", action="store_true", help="apaga um ambiente anterior")
+    ap.add_argument("--manager-only", action="store_true",
+                    help="só Manager, banco e r1, sem cadastros; imprime a demo de identidade")
     args = ap.parse_args()
     root = Path(args.root).resolve()
     if root.exists():
@@ -144,8 +202,14 @@ def main() -> int:
                 subprocess.run([sys.executable, "-m", "tsm_client", "--home", str(home),
                                 "teardown", "--stop-daemon"], check=False)
         remove_tree(root)
-    create(root, args.port)
     rel = root.relative_to(REPO_ROOT) if root.is_relative_to(REPO_ROOT) else root
+    if args.manager_only:
+        create_manager(root)
+        print(f"Manager criado em {rel} (banco migrado, projeto demo em r1, sem cadastros)")
+        for line in identity_demo(rel, args.port):
+            print(line)
+        return 0
+    create(root, args.port)
     print(f"ambiente criado em {rel}")
     print(f"  Manager: .venv\\Scripts\\tsm-manager serve --config {rel}\\manager.json "
           f"--port {args.port}")
