@@ -2,13 +2,12 @@
 
 O Manager roda **dentro** do contêiner como ``tsm-manager`` (Python 3.12 e Git 2.43 do
 Ubuntu 24.04), com a config ``version: 2``. A API escuta só em ``127.0.0.1`` do contêiner;
-um relay ``socat`` de teste a expõe no loopback do host.
+relays ``socat`` de teste a expõem no loopback do host.
 
-A publicação pelo Mutagen sobre SSH, com contas de dispositivo ``tsm-d-…`` criadas na
-aprovação, exige o helper sob ``sudo`` e o sshd com ``AuthorizedKeysFile`` e
-``Match Group``: esses cenários ficam marcados como pulados até a imagem ter essa
-infraestrutura. Aqui ficam o Manager no contêiner, o merge no Git do Ubuntu e o tráfego
-diferencial do transporte (sem Manager).
+A colaboração usa identidade real: o admin aprova pelo ``tsm``, o helper cria as contas
+``tsm-d-…`` sob ``sudo`` e os PCs publicam e recebem pelo Mutagen sobre SSH com essas
+contas. O tráfego diferencial é só do transporte (sem Manager) e roda no contêiner ``sshd``,
+com as contas de dispositivo antigas.
 """
 
 from __future__ import annotations
@@ -37,6 +36,15 @@ from tests.integration_ssh.conftest import (
     docker,
     make_ssh_home,
 )
+from tests.integration_ssh.device_box import (
+    SHARED,
+    BoxManager,
+    BoxPc,
+    approve,
+    bind,
+    bootstrap_admin,
+    enroll,
+)
 from tsm_client.adapters.mutagen import MutagenAdapter, SubprocessRunner, mutagen_env
 from tsm_client.cli import run as cli_run
 from tsm_client.rules import ProjectRules
@@ -44,10 +52,9 @@ from tsm_client.rules import ProjectRules
 pytestmark = [pytest.mark.ssh, pytest.mark.timeout(1800)]
 
 SPELLS = "data/scripts/spells.lua"
+CREATURES = "data/scripts/creatures.lua"
 DEMO = REPO_ROOT / "examples" / "demo-project"
 CONFIG = "/etc/tsm/manager.json"
-NEEDS_DEVICE_ACCOUNTS = pytest.mark.skip(
-    reason="exige o helper sob sudo e o sshd com AuthorizedKeysFile no contêiner")
 
 
 def manager_config() -> dict:
@@ -79,12 +86,8 @@ def stop_manager(c: MgrContainer) -> None:
 def test_manager_v2_in_container(mgr_container):
     """``migrate``, ``init-project`` e ``serve`` como ``tsm-manager``, com os grupos reais."""
     c = mgr_container
-    stop_manager(c)
-    c.setup("reset")
+    c.reset()  # /srv/ts vazio: o init-project cria o projeto, e o shared nasce do r1
     shared = f"{REMOTE_PROJECT}/shared"
-    c.sh(f"find {shared} -mindepth 1 -delete")  # o shared nasce da materialização do r1
-    c.sh("rm -rf /srv/ts/manager && install -d -o tsm-manager -g tsm-manager -m 0700 "
-         "/srv/ts/manager")
     # a config da identidade de teste é recusada, com a orientação de migração
     install_config(c, {"version": 1, "root": "/srv/ts", "identities": [],
                        "projects": [{"id": "demo", "bindings": []}]})
@@ -108,8 +111,8 @@ def test_manager_v2_in_container(mgr_container):
             assert owner == "tsm-manager" and group == "tsm-readers", (path, owner, group)
             is_dir = c.sh(f"test -d '{shared}/{path}' && echo d || echo f").stdout.strip()
             assert mode == ("2750" if is_dir == "d" else "640"), (path, mode)
-        r = c.sh(f"touch {shared}/intruso 2>&1; echo rc=$?", user="tsm-dev-a", check=False)
-        assert "rc=0" not in r.stdout  # dispositivo não escreve no shared
+        r = c.sh(f"touch {shared}/intruso 2>&1; echo rc=$?", user="nobody", check=False)
+        assert "rc=0" not in r.stdout  # outras contas não escrevem no shared
         assert "verify: ok" in c.manager("verify", "--config", CONFIG).stdout
         assert c.sh(f"{VENV}/python -c 'import sys; print(sys.version_info[:2])'"
                     ).stdout.strip() == "(3, 12)"
@@ -117,16 +120,94 @@ def test_manager_v2_in_container(mgr_container):
         stop_manager(c)
 
 
-@NEEDS_DEVICE_ACCOUNTS
-def test_publish_merge_conflict_over_ssh():
+# ---------------------------------------------------------------- colaboração pelo SSH
+
+
+@pytest.fixture(scope="module")
+def ssh_collab(mgr_container, tmp_path_factory, mutagen_exe, ssh_dir):
+    """Admin, A e B aprovados pelo ``tsm``, com contas ``tsm-d-…`` e o ``bind`` feito."""
+    box = BoxManager(mgr_container)
+    box.prepare()
+    box.start()
+    base = tmp_path_factory.mktemp("collab-ssh")
+    pcs = [BoxPc(base / name, n, box, mutagen_exe=mutagen_exe, ssh_dir=ssh_dir)
+           for name, n in (("admin", 1), ("pcA", 2), ("pcB", 3))]
+    admin, a, b = pcs
+    try:
+        bootstrap_admin(box, admin)
+        for pc, name in ((a, "Dev A"), (b, "Dev B")):
+            approve(admin, enroll(admin, pc, name))
+            bind(pc)
+        yield box, a, b
+    finally:
+        for pc in pcs:
+            pc.teardown()
+        box.stop()
+        mgr_container.reset()
+
+
+def head_revision(pc: BoxPc) -> int:
+    return int(pc.json("history")[0]["revision"])
+
+
+def test_publish_merge_conflict_over_ssh(ssh_collab):
     """Dois dispositivos aprovados publicam pelo Mutagen sobre SSH: arquivos distintos
     mesclam, a mesma linha bloqueia sem tocar a pasta e a resolução explícita publica."""
+    box, a, b = ssh_collab
+    r = head_revision(a)
+    a.edit(SPELLS, b"mana = 20", b"mana = 21")
+    b.edit(CREATURES, b"health = 20", b"health = 22")
+    assert f"publicado: r{r + 1}" in a.tsm("publish", SPELLS)[1]
+    assert f"publicado: r{r + 2}" in b.tsm("publish", CREATURES)[1]
+    a.tsm("pull", "--wait", "300")
+    b.tsm("pull", "--wait", "300")
+    for pc in (a, b):
+        assert b"mana = 21" in (pc.work / SPELLS).read_bytes()
+        assert b"health = 22" in (pc.work / CREATURES).read_bytes()
+    # mesma linha → bloqueado, pasta intacta, resolução explícita
+    a.edit(SPELLS, b"level = 15", b"level = 16")
+    b.edit(SPELLS, b"level = 15", b"level = 17")
+    a.tsm("publish", SPELLS)
+    before = (b.work / SPELLS).read_bytes()
+    assert "conflito (content)" in b.tsm("publish", SPELLS, expect=4)[2]
+    assert (b.work / SPELLS).read_bytes() == before
+    b.tsm("pull", "--wait", "300", "--resolve", f"{SPELLS}=ours")
+    assert f"publicado: r{r + 4}" in b.tsm("publish", SPELLS)[1]
+    a.tsm("pull", "--wait", "300")
+    assert b"level = 17" in (a.work / SPELLS).read_bytes()
+    assert "verify: ok" in box.cli("verify").stdout
 
 
-@NEEDS_DEVICE_ACCOUNTS
-def test_shared_permissions_and_no_halt():
+def test_shared_permissions_and_no_halt(ssh_collab):
     """Exclusão em massa confirmada, shared ``tsm-manager:tsm-readers`` (``2750``/``0640``)
     escrito pelo Manager e nenhuma sessão de download parada por salvaguarda."""
+    box, a, b = ssh_collab
+    r = head_revision(a)
+    (a.work / "data" / "new").mkdir(parents=True)
+    (a.work / "data" / "new" / "x.lua").write_bytes(b"return 'x'\n")
+    for rel in ("README.md", SPELLS, CREATURES):
+        (a.work / rel).unlink()
+    a.tsm("publish", "--all", expect=3)  # 3 de 4 arquivos: exclusão em massa
+    assert f"publicado: r{r + 1}" in a.tsm("publish", "--all", "--confirm-deletions")[1]
+    stat = box.c.sh(f"cd {SHARED} && find . -mindepth 1 -exec stat -c '%a %U %G %n' {{}} +"
+                    ).stdout.splitlines()
+    entries = {line.split(" ", 3)[3]: line.split(" ", 3)[:3] for line in stat}
+    for path, (mode, owner, group) in entries.items():
+        assert owner == "tsm-manager" and group == "tsm-readers", (path, owner, group)
+        is_dir = box.c.sh(f"test -d '{SHARED}/{path}' && echo d || echo f").stdout.strip()
+        assert mode == ("2750" if is_dir == "d" else "640"), (path, mode)
+    assert "./.tsm/revision.json" in entries and "./data/new/x.lua" in entries
+    assert "./data/scripts/spells.lua" not in entries
+    # o dispositivo continua sem escrever no shared, pela própria conta SSH
+    touch = a.ssh(f"touch {SHARED}/intruso")
+    assert touch.returncode != 0 and "Permission denied" in touch.stderr, touch.stderr
+    # nenhuma sessão de download parou por salvaguarda; B converge
+    b.tsm("pull", "--wait", "300", "--confirm-deletions")
+    assert not (b.work / SPELLS).exists() and (b.work / "data/new/x.lua").exists()
+    for pc in (a, b):
+        download = pc.sessions()["download"]
+        assert not download.raw_status.startswith("halted"), download.raw_status
+    assert "verify: ok" in box.cli("verify").stdout
 
 
 # ----------------------------------------------------------------
@@ -222,9 +303,9 @@ def _stable_total(counts: Path, quiet: float = 1.5, timeout: float = 120) -> int
     return last
 
 
-def test_differential_traffic(tmp_path, mgr_container, mutagen_exe, ssh_dir):
-    c = mgr_container
-    stop_manager(c)
+def test_differential_traffic(tmp_path, sshd, mutagen_exe, ssh_dir):
+    """Transporte puro (sem Manager), com as contas de dispositivo antigas do contêiner sshd."""
+    c = sshd
     c.setup("restore-host-keys")
     c.setup("reset")
     user, dev, alias = DEVS["pcA"]

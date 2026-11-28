@@ -1,7 +1,9 @@
-"""Integração SSH: Mutagen + OpenSSH reais contra um contêiner sshd ``linux/arm64``.
+"""Integração SSH: Mutagen + OpenSSH reais contra contêineres ``linux/arm64``.
 
-- Imagem: ``tests/fixtures/sshd`` (contas tsm-dev-a, tsm-dev-b, tsm-manager; shell de
-  auditoria; /srv/ts em volume nomeado, outro filesystem que /home).
+- Imagem ``tests/fixtures/sshd`` (transporte): contas tsm-dev-a, tsm-dev-b, tsm-manager;
+  shell de auditoria; /srv/ts em volume nomeado, outro filesystem que /home.
+- Imagem ``tests/fixtures/manager`` (Manager e contas de dispositivo): helper sob sudo,
+  sshd com ``AllowGroups tsm-devices`` e relays ``socat`` de teste para a API, um por PC.
 - O Client usa HOME gerenciado (config SSH, known_hosts fixado, chave por dispositivo) e
   o OpenSSH do Git for Windows via ``MUTAGEN_SSH_PATH``. O ``~/.ssh`` pessoal é conferido
   por hash antes e depois de toda a sessão de testes.
@@ -269,8 +271,20 @@ def timed(fn) -> float:
 
 
 MANAGER_IMAGE = f"tsm-manager-test:{PLATFORM.split('/')[-1]}"
+MANAGER_CONTEXT = REPO_ROOT / "tests" / "fixtures" / "manager"
 VENV = "/opt/tsm-venv/bin"
+HELPER = "/usr/local/libexec/tsm-provision"
 API_PORT, RELAY_PORT = 8740, 8741
+# Relays por PC: porta 8750+N do contêiner → 127.0.0.1:8740 saindo de 127.0.0.(50+N).
+PC_RELAYS = 8
+
+
+def pc_relay_port(n: int) -> int:
+    return 8750 + n
+
+
+def pc_relay_source(n: int) -> str:
+    return f"127.0.0.{50 + n}"
 
 
 # ---------------------------------------------------------------- contêiner com Manager
@@ -279,14 +293,19 @@ API_PORT, RELAY_PORT = 8740, 8741
 @dataclass
 class MgrContainer(Container):
     api_port: int = 0
+    pc_ports: dict[int, int] = field(default_factory=dict)
 
     def manager(self, *args: str, check: bool = True):
         return self.sh(f"{VENV}/tsm-manager " + " ".join(args), user="tsm-manager",
                        check=check, timeout=600)
 
+    def reset(self) -> None:
+        """Contêiner sem Manager, sem contas de dispositivo e com ``/srv/ts`` vazio."""
+        self.sh("tsm-box reset")
+
 
 @pytest.fixture(scope="session")
-def manager_image(sshd) -> str:
+def manager_image() -> str:
     if docker("image", "inspect", MANAGER_IMAGE, check=False).returncode == 0 and not \
             os.environ.get("TSM_REBUILD_MANAGER_IMAGE"):
         return MANAGER_IMAGE
@@ -294,9 +313,9 @@ def manager_image(sshd) -> str:
         ign = shutil.ignore_patterns("*.egg-info", "__pycache__", "build", "dist")
         shutil.copytree(REPO_ROOT / "common", Path(ctx) / "common", ignore=ign)
         shutil.copytree(REPO_ROOT / "server", Path(ctx) / "server", ignore=ign)
-        shutil.copy(REPO_ROOT / "tests" / "fixtures" / "manager" / "Dockerfile", ctx)
-        docker("build", "--platform", PLATFORM, "--build-arg", f"BASE={IMAGE}", "-t",
-               MANAGER_IMAGE, ctx, timeout=3600)
+        shutil.copytree(MANAGER_CONTEXT, Path(ctx) / "manager", ignore=ign)
+        shutil.copy(MANAGER_CONTEXT / "Dockerfile", ctx)
+        docker("build", "--platform", PLATFORM, "-t", MANAGER_IMAGE, ctx, timeout=3600)
     return MANAGER_IMAGE
 
 
@@ -304,13 +323,19 @@ def manager_image(sshd) -> str:
 def mgr_container(manager_image) -> Iterator[MgrContainer]:
     suffix = uuid.uuid4().hex[:8]
     name, volume = f"tsm-mgr-{suffix}", f"tsm-mgr-srv-{suffix}"
-    docker("run", "-d", "--platform", PLATFORM, "--name", name, "--hostname", "tsm-sshd",
-           "-p", "127.0.0.1::22", "-p", f"127.0.0.1::{RELAY_PORT}", "-v", f"{volume}:/srv/ts",
-           manager_image)
+    relays = [pc_relay_port(n) for n in range(1, PC_RELAYS + 1)]
+    published = [a for p in [22, RELAY_PORT, *relays] for a in ("-p", f"127.0.0.1::{p}")]
+    docker("run", "-d", "--platform", PLATFORM, "--name", name, "--hostname", "tsm-box",
+           *published, "-v", f"{volume}:/srv/ts", manager_image)
     try:
         docker("cp", f"{DEMO}{os.sep}.", f"{name}:/opt/demo")
         wait_until(lambda: docker("exec", name, "pgrep", "-x", "sshd",
                                   check=False).returncode == 0, 60, 0.5, "sshd")
+        installed = docker("exec", name, "sha256sum", HELPER).stdout.split()[0]
+        expected = hashlib.sha256((REPO_ROOT / "server" / "helper" / "tsm-provision")
+                                  .read_bytes()).hexdigest()
+        assert installed == expected, ("helper da imagem difere do repositório: reconstrua "
+                                       "com TSM_REBUILD_MANAGER_IMAGE=1")
 
         def mapped(port: int) -> int:
             out = docker("port", name, f"{port}/tcp").stdout.strip().splitlines()[0]
@@ -318,10 +343,16 @@ def mgr_container(manager_image) -> Iterator[MgrContainer]:
 
         keys = docker("exec", name, "sh", "-c", "cat /etc/ssh/ssh_host_*_key.pub").stdout
         c = MgrContainer(name, volume, mapped(22), [k for k in keys.splitlines() if k.strip()],
-                         api_port=mapped(RELAY_PORT))
-        # relay de teste: host 127.0.0.1:<mapeada> → contêiner :8741 → 127.0.0.1:8740
+                         api_port=mapped(RELAY_PORT),
+                         pc_ports={n: mapped(pc_relay_port(n))
+                                   for n in range(1, PC_RELAYS + 1)})
+        # relays de teste: host 127.0.0.1:<mapeada> → contêiner → 127.0.0.1:8740 (o serve
+        # escuta só no loopback); os de PC saem de um endereço próprio (rate limit por PC)
         docker("exec", "-d", name, "socat", f"TCP-LISTEN:{RELAY_PORT},fork,reuseaddr",
                f"TCP:127.0.0.1:{API_PORT}")
+        for n in range(1, PC_RELAYS + 1):
+            docker("exec", "-d", name, "socat", f"TCP-LISTEN:{pc_relay_port(n)},fork,reuseaddr",
+                   f"TCP:127.0.0.1:{API_PORT},bind={pc_relay_source(n)}")
         yield c
     finally:
         docker("rm", "-f", name, check=False)

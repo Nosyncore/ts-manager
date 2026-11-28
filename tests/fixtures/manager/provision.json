@@ -1,0 +1,11 @@
+{
+  "root": "/srv/ts",
+  "account_prefix": "tsm-d-",
+  "devices_group": "tsm-devices",
+  "shared_group": "tsm-readers",
+  "workspace_group": "tsm-ws",
+  "manager_group": "tsm-manager",
+  "keys_dir": "/etc/tsm/authorized_keys",
+  "projects": ["demo"],
+  "process_wait_s": 10
+}

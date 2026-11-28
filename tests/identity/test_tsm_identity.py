@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import REPO_ROOT
-from tests.identity.conftest import Pc
+from tests.identity.conftest import Pc, acl_of
 from tests.integration.conftest import wait_until
 from tests.manager.identity_http import KEYGEN
 from tsm_client.adapters.acl import current_user_sid
@@ -55,18 +55,6 @@ def ssh_keygen_env(home: Path) -> dict[str, str]:
     if os.environ.get("SYSTEMROOT"):
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
     return env
-
-
-def acl_of(path: Path) -> dict:
-    script = (f"$a = Get-Acl -LiteralPath '{path}'; "
-              "$r = @($a.Access | ForEach-Object { [pscustomobject]@{"
-              "sid=$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value;"
-              " inherited=$_.IsInherited; type=\"$($_.AccessControlType)\"} }); "
-              "[pscustomobject]@{protected=$a.AreAccessRulesProtected; rules=$r} | "
-              "ConvertTo-Json -Depth 4 -Compress")
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                       capture_output=True, text=True, timeout=60, check=True)
-    return json.loads(r.stdout)
 
 
 # ---------------------------------------------------------------- bootstrap e chave do dispositivo

@@ -1,0 +1,31 @@
+# sshd do contêiner do Manager (referência para o bloco das contas de dispositivo na VM).
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+LogLevel VERBOSE
+
+PermitRootLogin no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+# Padrão do Ubuntu: a fase "account" do PAM confere a expiração da conta.
+UsePAM yes
+PermitUserEnvironment no
+PrintMotd no
+
+# Só contas de dispositivo; nenhuma chave autorizada fora do bloco abaixo.
+AllowGroups tsm-devices
+AuthorizedKeysFile none
+
+# Necessário: o scp do OpenSSH >= 9 usa o protocolo SFTP para instalar o agente Mutagen.
+Subsystem sftp /usr/lib/openssh/sftp-server
+
+Match Group tsm-devices
+  # Gravado pelo helper (root:root 0644); a conta não altera a própria chave.
+  AuthorizedKeysFile /etc/tsm/authorized_keys/%u
+  AllowTcpForwarding no
+  AllowStreamLocalForwarding no
+  X11Forwarding no
+  AllowAgentForwarding no
+  PermitTunnel no
+  PermitTTY no

@@ -1,9 +1,10 @@
 """Helper ``tsm-provision`` executado como root no contêiner ``linux/arm64`` (Ubuntu 24.04).
 
-O helper é copiado para ``/usr/local/libexec/tsm-provision`` (``root:root 0755``) com a
-config em ``/etc/tsm/provision.json`` e uma raiz própria (``/srv/tsp``), fora do volume
-das suítes de colaboração. Os argumentos vão por ``docker exec`` direto, sem shell. Sudo,
-sudoers e login SSH com as contas criadas ficam com os testes da imagem completa.
+O helper vem instalado na imagem em ``/usr/local/libexec/tsm-provision`` (``root:root
+0755``). O teste troca a config ``/etc/tsm/provision.json`` por uma com raiz própria
+(``/srv/tsp``), fora do volume das suítes de colaboração, e restaura a da imagem no fim.
+Os argumentos vão por ``docker exec`` direto, como root e sem shell; o caminho pelo
+``sudo`` e o login SSH com as contas criadas ficam em ``test_identity_ssh.py``.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from tests.conftest import FIXTURES, REPO_ROOT
+from tests.conftest import FIXTURES
 from tests.integration_ssh.conftest import MgrContainer, docker
 
 pytestmark = [pytest.mark.ssh, pytest.mark.timeout(1800)]
@@ -73,21 +74,22 @@ class Box:
 @pytest.fixture
 def box(mgr_container: MgrContainer) -> Iterator[Box]:
     c = mgr_container
-    c.sh("install -d -o root -g root -m 0755 /usr/local/libexec")
-    docker("cp",str(REPO_ROOT / "server" / "helper" / "tsm-provision"), f"{c.name}:{HELPER}")
+    # o helper vem da imagem (root:root 0755, mesmo conteúdo do repositório)
+    assert c.sh(f"stat -c '%U:%G %a' {HELPER}").stdout.strip() == "root:root 755"
+    image_config = c.sh("cat /etc/tsm/provision.json").stdout
     c.sh(f"""set -e
-chown root:root {HELPER} && chmod 0755 {HELPER}
-groupadd -f tsm-devices && groupadd -f tsm-ws
-usermod -aG tsm-ws tsm-manager
 {_CLEAN}
-install -d -o root -g root -m 0755 {ROOT} {ROOT}/projects
+install -d -o root -g root -m 0755 {ROOT} {ROOT}/projects {KEYS_DIR}
 install -d -o tsm-manager -g tsm-manager -m 0755 {ROOT}/projects/demo
 install -d -o tsm-manager -g tsm-manager -m 0711 {WS}
 """)
-    c.sh("cat > /etc/tsm/provision.json && chown root:root /etc/tsm/provision.json "
-         "&& chmod 0644 /etc/tsm/provision.json", input=json.dumps(CONFIG))
-    yield Box(c)
-    c.sh(_CLEAN)
+    c.sh("cat > /etc/tsm/provision.json", input=json.dumps(CONFIG))
+    try:
+        yield Box(c)
+    finally:
+        c.sh(_CLEAN)
+        c.sh(f"install -d -o root -g root -m 0755 {KEYS_DIR}")
+        c.sh("cat > /etc/tsm/provision.json", input=image_config)
 
 
 def test_helper_header_and_runtime(box):

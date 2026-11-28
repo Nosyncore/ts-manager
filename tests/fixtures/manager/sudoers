@@ -1,0 +1,2 @@
+# O Manager executa só o helper de provisionamento como root, sem senha.
+tsm-manager ALL=(root) NOPASSWD: /usr/local/libexec/tsm-provision

@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import io
 import json
+import subprocess
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
@@ -71,6 +72,19 @@ class Pc:
 
     def json(self, *args: str) -> Any:
         return json.loads(self.tsm(*args, "--json")[1])
+
+
+def acl_of(path: Path) -> dict:
+    """ACL do arquivo pelo ``Get-Acl``: proteção (sem herança) e entradas por SID."""
+    script = (f"$a = Get-Acl -LiteralPath '{path}'; "
+              "$r = @($a.Access | ForEach-Object { [pscustomobject]@{"
+              "sid=$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value;"
+              " inherited=$_.IsInherited; type=\"$($_.AccessControlType)\"} }); "
+              "[pscustomobject]@{protected=$a.AreAccessRulesProtected; rules=$r} | "
+              "ConvertTo-Json -Depth 4 -Compress")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                       capture_output=True, text=True, timeout=60, check=True)
+    return json.loads(r.stdout)
 
 
 def tree_hash(root: Path) -> str:
