@@ -35,6 +35,7 @@ from tests.integration_ssh.device_box import (
     bind,
     bootstrap_admin,
     enroll,
+    reaches_gate,
 )
 from tsm_client.adapters.acl import current_user_sid
 from tsm_client.cli import EXIT_IDENTITY, EXIT_REFUSED, EXIT_UNAVAILABLE
@@ -203,12 +204,14 @@ def test_nested_entries_get_the_workspace_group_and_stay_isolated(box, pcs):
     assert box.c.sh(f"cat {tree}/{deep}", user="tsm-manager").stdout == "return 5\n"
     assert "publicado: r3" in ana.tsm("publish", deep, "-m", "aninhado")[1]
     assert box.pid() == world["serve_pid"]  # sem reinício do Manager
-    # outro dispositivo, também em tsm-ws, pela própria conta SSH
+    # outro dispositivo, também em tsm-ws: pelo SSH, o gate recusa qualquer comando; como a
+    # própria conta, as permissões UNIX barram a leitura
+    assert reaches_gate(beto.ssh(f"ls {WORKSPACES}"))
     for cmd in (f"ls {WORKSPACES}", f"ls {WORKSPACES}/{ana.account}",
                 f"cat {tree}/data/n1/f1.lua", f"touch {SHARED}/intruso"):
-        r = beto.ssh(cmd)
+        r = box.as_account(beto.account, cmd)
         assert r.returncode != 0 and "Permission denied" in r.stderr, (cmd, r.stderr)
-    assert beto.ssh(f"ls {WORKSPACES}/{beto.account}/tree").returncode == 0
+    assert box.as_account(beto.account, f"ls {WORKSPACES}/{beto.account}/tree").returncode == 0
 
 
 # ---------------------------------------------------------------- sudo e helper
@@ -254,11 +257,13 @@ def test_sudo_runs_only_the_helper(box, pcs):
     for path in (HELPER, "/etc/tsm/provision.json", "/etc/sudoers.d/tsm-provision", KEYS_DIR,
                  "/etc/tsm", "/etc/sudoers.d"):
         assert c.sh(f"test -w {path}", user="tsm-manager", check=False).returncode == 1, path
-    # conta de dispositivo: nem pelo sudo nem executando o helper direto
+    # conta de dispositivo: pelo SSH o gate recusa; como a conta, nem pelo sudo nem
+    # executando o helper direto
     ana = pcs("ana", 2)
-    r = ana.ssh(f"sudo -n {HELPER} inspect-device {ana.account} demo")
+    assert reaches_gate(ana.ssh(f"sudo -n {HELPER} inspect-device {ana.account} demo"))
+    r = box.as_account(ana.account, f"sudo -n {HELPER} inspect-device {ana.account} demo")
     assert r.returncode == 1 and "sudo:" in r.stderr, r.stderr
-    r = ana.ssh(f"{HELPER} inspect-device {ana.account} demo")
+    r = box.as_account(ana.account, f"{HELPER} inspect-device {ana.account} demo")
     assert r.returncode == 4 and json.loads(r.stdout.splitlines()[-1])["error"] == "system"
     # o mesmo SudoProvisioner do Manager, como tsm-manager: o helper funciona, outro não
     script = (
@@ -351,7 +356,7 @@ def test_block_and_unblock_all_devices_of_the_user(box, pcs):
     admin.tsm("admin", "devices", "revoke", ana3.device_id)
     assert ana3.ssh("true").returncode == 255
     for pc in (ana, ana2):
-        assert pc.ssh("true").returncode == 0
+        assert reaches_gate(pc.ssh("true"))
     admin.tsm("admin", "users", "block", user)
     for pc in (ana, ana2):
         state = box.account_state(pc.account)
@@ -360,7 +365,7 @@ def test_block_and_unblock_all_devices_of_the_user(box, pcs):
         assert pc.tsm("whoami", expect=None)[0] == EXIT_IDENTITY
     admin.tsm("admin", "users", "unblock", user)
     for pc in (ana, ana2):
-        assert pc.ssh("true").returncode == 0
+        assert reaches_gate(pc.ssh("true"))
         assert pc.json("whoami")["session"]["scope"] == "full"
     start = time.monotonic()
     wait_until(ana.connected, 180, 2, "Mutagen de volta depois do desbloqueio")

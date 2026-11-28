@@ -17,12 +17,17 @@ PrintMotd no
 AllowGroups tsm-devices
 AuthorizedKeysFile none
 
-# Necessário: o scp do OpenSSH >= 9 usa o protocolo SFTP para instalar o agente Mutagen.
-Subsystem sftp /usr/lib/openssh/sftp-server
+# Sem subsistema SFTP: o agente Mutagen vem instalado na imagem, e o sshd só atende
+# contas de dispositivo.
 
 Match Group tsm-devices
   # Gravado pelo helper (root:root 0644); a conta não altera a própria chave.
   AuthorizedKeysFile /etc/tsm/authorized_keys/%u
+  # Só a invocação do agente fixado; shell, comandos, scp e sftp são recusados.
+  ForceCommand /usr/local/libexec/tsm-ssh-gate
+  # A conta grava no próprio home pela sincronização: ~/.ssh/rc não roda antes do gate.
+  PermitUserRC no
+  DisableForwarding yes
   AllowTcpForwarding no
   AllowStreamLocalForwarding no
   X11Forwarding no

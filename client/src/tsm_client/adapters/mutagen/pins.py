@@ -26,6 +26,12 @@ SIGNING_KEY_FINGERPRINT = "34E4B7729CFC6FB4E776CB3B781D56DB8AFBBFEA"
 AGENT_BUNDLE_NAME = "mutagen-agents.tar.gz"
 # Agentes que precisam existir no pacote (alvo do MVP: VM Ubuntu ARM64).
 REQUIRED_AGENTS = ("linux_arm64", "linux_amd64")
+# Hashes dos agentes pré-instalados na imagem do servidor, medidos nos membros do
+# ``mutagen-agents.tar.gz`` do release (pacote conferido pelo hash fixado em ``ASSETS``).
+AGENT_SHA256 = {
+    "linux_arm64": "309b9074a47c1faaf78c2e2f2f06f7f431d55244bd5f4b5a497117d143e87e0e",
+    "linux_amd64": "a367328e27deb308c69eb828451c3740d0e9a6dcfb327d2da51b20757c2ff706",
+}
 
 
 @dataclass(frozen=True)

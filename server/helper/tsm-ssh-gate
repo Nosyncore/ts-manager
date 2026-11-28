@@ -1,0 +1,89 @@
+#!/usr/bin/python3 -I
+"""tsm-ssh-gate: único comando executado pelas contas SSH de dispositivo.
+
+Instalado como ``ForceCommand`` no bloco ``Match Group`` das contas de dispositivo do sshd.
+O comando pedido pelo cliente chega em ``SSH_ORIGINAL_COMMAND``; só uma invocação é
+aceita, comparada byte a byte com a que o Mutagen envia quando o agente já está instalado:
+
+    .mutagen/agents/<versão>/mutagen-agent synchronizer --log-level=<nível>
+
+O agente executado é o da imagem, pelo caminho absoluto (o link no home da conta nunca é
+seguido), com um ambiente reconstruído. Qualquer outro pedido (shell, outro comando, outro
+modo do agente, outra versão, TTY) é recusado.
+
+Códigos: 1 comando não permitido, 2 agente indisponível. Nunca 126 nem 127: com esses
+códigos o Mutagen concluiria que o agente falta e tentaria instalá-lo.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+
+AGENT_VERSION = "0.18.1"
+AGENT_PATH = "/usr/local/lib/tsm/mutagen-agent"
+REQUESTED_AGENT = f".mutagen/agents/{AGENT_VERSION}/mutagen-agent"
+MODE = "synchronizer"
+LOG_LEVELS = ("disabled", "error", "warn", "info", "debug", "trace")
+MAX_COMMAND_BYTES = 256
+AGENT_PATH_ENV = "/usr/bin:/bin"
+
+EXIT_REFUSED, EXIT_UNAVAILABLE = 1, 2
+MSG_REFUSED = "tsm-ssh-gate: comando não permitido\n"
+MSG_UNAVAILABLE = "tsm-ssh-gate: agente indisponível\n"
+
+_ALLOWED = {f"{REQUESTED_AGENT} {MODE} --log-level={level}": level for level in LOG_LEVELS}
+
+
+@dataclass(frozen=True)
+class Allow:
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Refuse:
+    reason: str
+
+
+def decide(original: str | None, *, tty: bool, uid: int) -> Allow | Refuse:
+    """Decide o pedido do cliente; função pura (sem acesso ao sistema)."""
+    if uid == 0:
+        return Refuse("root")
+    if tty:
+        return Refuse("tty")
+    if original is None:
+        return Refuse("shell")
+    if len(original.encode("utf-8", "surrogateescape")) > MAX_COMMAND_BYTES:
+        return Refuse("longo")
+    level = _ALLOWED.get(original)
+    if level is None:
+        return Refuse("comando")
+    return Allow((AGENT_PATH, MODE, f"--log-level={level}"))
+
+
+def agent_env(pw) -> dict[str, str]:
+    """Ambiente do agente: só identidade e PATH, a partir do ``passwd`` do UID real."""
+    return {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+            "PATH": AGENT_PATH_ENV}
+
+
+def main(environ, execve, stderr, getpwuid, getuid) -> int:
+    uid = getuid()
+    decision = decide(environ.get("SSH_ORIGINAL_COMMAND"), tty="SSH_TTY" in environ, uid=uid)
+    if isinstance(decision, Refuse):
+        stderr.write(MSG_REFUSED)
+        return EXIT_REFUSED
+    try:
+        env = agent_env(getpwuid(uid))
+        execve(decision.argv[0], list(decision.argv), env)
+    except (OSError, KeyError):
+        pass
+    stderr.write(MSG_UNAVAILABLE)
+    return EXIT_UNAVAILABLE
+
+
+if __name__ == "__main__":
+    import pwd
+
+    sys.exit(main(os.environ, os.execve, sys.stderr, pwd.getpwuid, os.getuid))

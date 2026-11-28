@@ -8,6 +8,10 @@
   config SSH gerada pelo ``tsm bind``.
 - ``bootstrap_admin``, ``enroll`` e ``approve``: cadastro e aprovação pelo ``tsm`` e pela
   CLI do Manager, como o operador e o admin fazem.
+- As contas de dispositivo só executam o agente Mutagen (gate de comandos): ``reaches_gate``
+  distingue "autenticou e o gate recusou" de "autenticação recusada" (255), e
+  ``BoxManager.as_account`` roda um comando como a conta (``docker exec -u``) para conferir
+  permissões UNIX.
 """
 
 from __future__ import annotations
@@ -36,6 +40,14 @@ WORKSPACES = f"{REMOTE_PROJECT}/workspaces"
 SHARED = f"{REMOTE_PROJECT}/shared"
 KEYS_DIR = "/etc/tsm/authorized_keys"
 ACCOUNT_PREFIX = "tsm-d-"
+GATE_REFUSED = 1
+GATE_MESSAGE = "tsm-ssh-gate: comando não permitido"
+AGENT_COMMAND = ".mutagen/agents/0.18.1/mutagen-agent synchronizer --log-level=info"
+
+
+def reaches_gate(r: subprocess.CompletedProcess) -> bool:
+    """Autenticou e o gate recusou o comando (o shell e os comandos nunca rodam)."""
+    return r.returncode == GATE_REFUSED and GATE_MESSAGE in r.stderr
 
 
 def account_of(device_id: str) -> str:
@@ -167,6 +179,10 @@ class BoxManager:
     def manifest(self, path: str) -> dict[str, str]:
         return self.c.manifest(path)
 
+    def as_account(self, account: str, script: str) -> subprocess.CompletedProcess:
+        """Comando como a conta de dispositivo, dentro do contêiner (sem passar pelo SSH)."""
+        return self.c.sh(script, user=account, check=False)
+
 
 class BoxPc(Pc):
     """PC de teste no Windows: o ``tsm`` com ``<home>`` próprio e um relay só dele."""
@@ -210,35 +226,43 @@ class BoxPc(Pc):
     def account(self) -> str:
         return account_of(self.device_id)
 
-    def ssh(self, *command: str, timeout: float = 90) -> subprocess.CompletedProcess:
-        """``ssh`` do Git for Windows pela config gerada pelo ``tsm bind`` (alias do vínculo)."""
-        home = self.home_dirs
-        exe = self.ssh_dir / ("ssh.exe" if (self.ssh_dir / "ssh.exe").exists() else "ssh")
-        env = {"HOME": str(home.ssh_home), "PATH": str(self.ssh_dir), "LC_ALL": "C"}
+    def tool(self, name: str) -> str:
+        """Executável do OpenSSH do Git for Windows (``ssh``, ``scp``, ``sftp``)."""
+        exe = self.ssh_dir / f"{name}.exe"
+        return str(exe if exe.exists() else self.ssh_dir / name)
+
+    def ssh_env(self) -> dict[str, str]:
+        env = {"HOME": str(self.home_dirs.ssh_home), "PATH": str(self.ssh_dir), "LC_ALL": "C"}
         if os.environ.get("SYSTEMROOT"):
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
-        return subprocess.run([str(exe), "-F", str(home.ssh_config), f"tsm-{self.binding_id}",
-                               *command], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout, check=False)
+        return env
 
-    def ssh_as(self, account: str, *command: str, timeout: float = 90
-               ) -> subprocess.CompletedProcess:
-        """``ssh`` com a chave do dispositivo para uma conta qualquer (sem vínculo)."""
-        home = self.home_dirs
-        exe = self.ssh_dir / ("ssh.exe" if (self.ssh_dir / "ssh.exe").exists() else "ssh")
+    def ssh(self, *command: str, timeout: float = 90) -> subprocess.CompletedProcess:
+        """``ssh`` do Git for Windows pela config gerada pelo ``tsm bind`` (alias do vínculo)."""
+        return subprocess.run([self.tool("ssh"), "-F", str(self.home_dirs.ssh_config),
+                               f"tsm-{self.binding_id}", *command], env=self.ssh_env(),
+                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, check=False)
+
+    def direct_options(self) -> list[str]:
+        """Opções de ``ssh``/``scp``/``sftp`` com a chave do dispositivo, sem a config do
+        ``bind`` (que anula encaminhamentos e TTY)."""
         known = self.root / "box_known_hosts"
         known.write_text("".join(f"[127.0.0.1]:{self.box.c.port} {' '.join(k.split()[:2])}\n"
                                  for k in self.box.c.host_keys), encoding="utf-8")
-        env = {"HOME": str(home.ssh_home), "PATH": str(self.ssh_dir), "LC_ALL": "C"}
-        if os.environ.get("SYSTEMROOT"):
-            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        return ["-F", "none", "-i", str(self.home_dirs.key_path), "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={known.as_posix()}",
+                "-o", "GlobalKnownHostsFile=none"]
+
+    def ssh_as(self, account: str, *command: str, options: tuple[str, ...] = (),
+               timeout: float = 90) -> subprocess.CompletedProcess:
+        """``ssh`` com a chave do dispositivo para uma conta qualquer (sem vínculo)."""
         return subprocess.run(
-            [str(exe), "-F", "none", "-i", str(home.key_path), "-o", "IdentitiesOnly=yes",
-             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-             "-o", f"UserKnownHostsFile={known.as_posix()}", "-o", "GlobalKnownHostsFile=none",
-             "-p", str(self.box.c.port), f"{account}@127.0.0.1", *command],
-            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=timeout, check=False)
+            [self.tool("ssh"), *self.direct_options(), *options, "-p", str(self.box.c.port),
+             f"{account}@127.0.0.1", *command],
+            env=self.ssh_env(), stdin=subprocess.DEVNULL, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=timeout, check=False)
 
     def adapter(self) -> MutagenAdapter:
         home = self.home_dirs

@@ -17,6 +17,9 @@ Regras:
 - binários por caminho absoluto, lista de argumentos, ambiente limpo;
 - diretórios e arquivos manipulados por descritor, sem seguir symlink;
 - a chave autorizada fica em <keys_dir>/<conta> (root:root 0644), fora do home da conta;
+- o create-device instala na conta o agente Mutagen da imagem: ~/.mutagen da conta (0700),
+  ~/.mutagen/agents/<versão> root:root 0755 e o link mutagen-agent para o agente da imagem,
+  componente a componente por descritor (a conta é dona de ~/.mutagen);
 - saída: uma linha JSON; códigos 0 ok, 2 argumento inválido, 3 conflito, 4 falha do sistema;
 - uma linha de syslog (logger -t tsm-provision) por execução.
 """
@@ -47,6 +50,9 @@ PGREP = "/usr/bin/pgrep"
 LOGGER = "/usr/bin/logger"
 CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
 SHELL = "/bin/sh"
+AGENT_VERSION = "0.18.1"
+AGENT_PATH = "/usr/local/lib/tsm/mutagen-agent"
+AGENT_NAME = "mutagen-agent"
 # O helper só roda em Linux; o valor 0 existe só para os testes fora dele.
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -60,6 +66,8 @@ GATE_MODE = 0o750
 TREE_MODE = 0o750
 KEYS_DIR_MODE = 0o755
 KEY_FILE_MODE = 0o644
+MUTAGEN_DIR_MODE = 0o700
+AGENTS_DIR_MODE = 0o755
 
 ACCOUNT_RE = re.compile(r"^tsm-d-[0-9a-f]{12}$")
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
@@ -220,15 +228,51 @@ class RealSystem:
                               stderr=subprocess.DEVNULL, timeout=60, check=False)
         return proc.returncode, proc.stdout
 
-    def lstat(self, path: str) -> Stat | None:
+    @staticmethod
+    def _stat(s: os.stat_result) -> Stat:
         import stat as st
-        try:
-            s = os.lstat(path)
-        except FileNotFoundError:
-            return None
         kind = ("link" if st.S_ISLNK(s.st_mode) else "dir" if st.S_ISDIR(s.st_mode)
                 else "file" if st.S_ISREG(s.st_mode) else "other")
         return Stat(kind, s.st_uid, s.st_gid, st.S_IMODE(s.st_mode))
+
+    def lstat(self, path: str) -> Stat | None:
+        try:
+            return self._stat(os.lstat(path))
+        except FileNotFoundError:
+            return None
+
+    # operações relativas a um diretório aberto (O_NOFOLLOW em cada componente)
+
+    def open_dir(self, path: str) -> int:
+        return os.open(path, os.O_RDONLY | _NOFOLLOW | _DIRECTORY)
+
+    def open_subdir(self, fd: int, name: str) -> int:
+        return os.open(name, os.O_RDONLY | _NOFOLLOW | _DIRECTORY, dir_fd=fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def lstat_at(self, fd: int, name: str) -> Stat | None:
+        try:
+            return self._stat(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        except FileNotFoundError:
+            return None
+
+    def mkdir_at(self, fd: int, name: str, mode: int) -> None:
+        os.mkdir(name, mode, dir_fd=fd)
+
+    def set_owner_mode_fd(self, fd: int, uid: int, gid: int, mode: int) -> None:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+
+    def readlink_at(self, fd: int, name: str) -> str:
+        return os.readlink(name, dir_fd=fd)
+
+    def unlink_at(self, fd: int, name: str) -> None:
+        os.unlink(name, dir_fd=fd)
+
+    def symlink_at(self, target: str, fd: int, name: str) -> None:
+        os.symlink(target, name, dir_fd=fd)
 
     def mkdir(self, path: str, mode: int) -> None:
         os.mkdir(path, mode)
@@ -385,6 +429,44 @@ class Helper:
         if self._installed_key(account) != data:
             self.sys.write_file(self._key_path(account), data, KEY_FILE_MODE)
 
+    def _subdir(self, parent: int, name: str, uid: int, gid: int, mode: int) -> int:
+        """Subdiretório real de ``parent`` com dono e modo; nunca segue link."""
+        st = self.sys.lstat_at(parent, name)
+        if st is not None and st.kind != "dir":
+            raise Failure(f"não é diretório real: {name}")
+        try:
+            if st is None:
+                self.sys.mkdir_at(parent, name, mode)
+            fd = self.sys.open_subdir(parent, name)
+        except OSError as exc:
+            raise Failure(f"não é diretório real: {name}") from exc
+        try:
+            self.sys.set_owner_mode_fd(fd, uid, gid, mode)
+        except BaseException:
+            self.sys.close(fd)
+            raise
+        return fd
+
+    def _install_agent(self, user: PwEntry) -> None:
+        """``~/.mutagen/agents/<versão>/mutagen-agent`` → agente da imagem."""
+        fds = [self.sys.open_dir(user.home)]
+        try:
+            fds.append(self._subdir(fds[-1], ".mutagen", user.uid, user.gid, MUTAGEN_DIR_MODE))
+            fds.append(self._subdir(fds[-1], "agents", 0, 0, AGENTS_DIR_MODE))
+            fds.append(self._subdir(fds[-1], AGENT_VERSION, 0, 0, AGENTS_DIR_MODE))
+            version = fds[-1]
+            st = self.sys.lstat_at(version, AGENT_NAME)
+            if st is not None:
+                if st.kind == "dir":
+                    raise Failure(f"diretório no lugar do agente: {AGENT_NAME}")
+                if st.kind == "link" and self.sys.readlink_at(version, AGENT_NAME) == AGENT_PATH:
+                    return
+                self.sys.unlink_at(version, AGENT_NAME)
+            self.sys.symlink_at(AGENT_PATH, version, AGENT_NAME)
+        finally:
+            for fd in reversed(fds):
+                self.sys.close(fd)
+
     def _run(self, argv: list[str], ok: tuple[int, ...] = (0,)) -> bytes:
         rc, out = self.sys.run(argv)
         if rc not in ok:
@@ -425,6 +507,7 @@ class Helper:
         if missing:
             self._run([USERMOD, "--append", "--groups", ",".join(missing), account])
         self._ensure_dir(user.home, user.uid, user.gid, HOME_MODE)
+        self._install_agent(user)
         gate = posixpath.join(workspaces, account)
         self._ensure_dir(gate, user.uid, manager_gid, GATE_MODE)
         self._ensure_dir(posixpath.join(gate, "tree"), user.uid, ws_gid, TREE_MODE)

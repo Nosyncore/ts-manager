@@ -44,6 +44,7 @@ from tests.integration_ssh.device_box import (
     bind,
     bootstrap_admin,
     enroll,
+    reaches_gate,
 )
 from tsm_client.adapters.mutagen import MutagenAdapter, SubprocessRunner, mutagen_env
 from tsm_client.cli import run as cli_run
@@ -198,8 +199,10 @@ def test_shared_permissions_and_no_halt(ssh_collab):
         assert mode == ("2750" if is_dir == "d" else "640"), (path, mode)
     assert "./.tsm/revision.json" in entries and "./data/new/x.lua" in entries
     assert "./data/scripts/spells.lua" not in entries
-    # o dispositivo continua sem escrever no shared, pela própria conta SSH
-    touch = a.ssh(f"touch {SHARED}/intruso")
+    # o dispositivo continua sem escrever no shared: pelo SSH o gate recusa o comando, e a
+    # própria conta não tem permissão de escrita
+    assert reaches_gate(a.ssh(f"touch {SHARED}/intruso"))
+    touch = box.as_account(a.account, f"touch {SHARED}/intruso")
     assert touch.returncode != 0 and "Permission denied" in touch.stderr, touch.stderr
     # nenhuma sessão de download parou por salvaguarda; B converge
     b.tsm("pull", "--wait", "300", "--confirm-deletions")

@@ -17,6 +17,7 @@ Variáveis:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -38,6 +39,7 @@ from tests.integration.conftest import (
     pc_config,
     wait_until,
 )
+from tsm_client.adapters.mutagen import pins
 from tsm_client.rules import IgnoreMatcher, ProjectRules
 
 PLATFORM = os.environ.get("TSM_SSH_PLATFORM", "linux/arm64")
@@ -274,6 +276,43 @@ MANAGER_IMAGE = f"tsm-manager-test:{PLATFORM.split('/')[-1]}"
 MANAGER_CONTEXT = REPO_ROOT / "tests" / "fixtures" / "manager"
 VENV = "/opt/tsm-venv/bin"
 HELPER = "/usr/local/libexec/tsm-provision"
+GATE = "/usr/local/libexec/tsm-ssh-gate"
+AGENT = "/usr/local/lib/tsm/mutagen-agent"
+AGENT_PLATFORM = PLATFORM.replace("/", "_")
+# Capacidades do contêiner do Manager: --cap-drop ALL e só estas (cada uma sustenta um
+# passo do sshd, do sudo ou do helper; test_capabilities_ssh.py confere a necessidade).
+CONTAINER_CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID",
+                          "SYS_CHROOT")
+
+
+def capability_args(capabilities=CONTAINER_CAPABILITIES) -> list[str]:
+    """Argumentos do ``docker run``: nenhuma capacidade além da lista; sshd na porta 22 sem
+    ``NET_BIND_SERVICE`` (o sysctl é explícito para não depender do padrão do daemon)."""
+    args = ["--cap-drop", "ALL", "--sysctl", "net.ipv4.ip_unprivileged_port_start=0"]
+    for cap in sorted(capabilities):
+        args += ["--cap-add", cap]
+    return args
+
+
+def _fetch_script():
+    spec = importlib.util.spec_from_file_location("fetch_mutagen_script",
+                                                  REPO_ROOT / "scripts" / "fetch_mutagen.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def agent_bundle() -> Path:
+    """Pacote de agentes do Mutagen fixado em ``.tools`` (``scripts/fetch_mutagen.py``)."""
+    root = pins.find_tools_root(REPO_ROOT)
+    bundle = pins.install_dir(root) / pins.AGENT_BUNDLE_NAME if root else None
+    if bundle is None or not bundle.is_file():
+        pytest.fail("Mutagen fixado ausente: rode 'python scripts/fetch_mutagen.py'")
+    return bundle
+
+
+def repo_sha256(*parts: str) -> str:
+    return hashlib.sha256(REPO_ROOT.joinpath(*parts).read_bytes()).hexdigest()
 API_PORT, RELAY_PORT = 8740, 8741
 # Relays por PC: porta 8750+N do contêiner → 127.0.0.1:8740 saindo de 127.0.0.(50+N).
 PC_RELAYS = 8
@@ -315,7 +354,11 @@ def manager_image() -> str:
         shutil.copytree(REPO_ROOT / "server", Path(ctx) / "server", ignore=ign)
         shutil.copytree(MANAGER_CONTEXT, Path(ctx) / "manager", ignore=ign)
         shutil.copy(MANAGER_CONTEXT / "Dockerfile", ctx)
-        docker("build", "--platform", PLATFORM, "-t", MANAGER_IMAGE, ctx, timeout=3600)
+        _fetch_script().write_agent(agent_bundle(), AGENT_PLATFORM,
+                                    Path(ctx) / "agent" / "mutagen-agent")
+        docker("build", "--platform", PLATFORM, "--build-arg",
+               f"AGENT_SHA256={pins.AGENT_SHA256[AGENT_PLATFORM]}", "-t", MANAGER_IMAGE, ctx,
+               timeout=3600)
     return MANAGER_IMAGE
 
 
@@ -326,16 +369,18 @@ def mgr_container(manager_image) -> Iterator[MgrContainer]:
     relays = [pc_relay_port(n) for n in range(1, PC_RELAYS + 1)]
     published = [a for p in [22, RELAY_PORT, *relays] for a in ("-p", f"127.0.0.1::{p}")]
     docker("run", "-d", "--platform", PLATFORM, "--name", name, "--hostname", "tsm-box",
-           *published, "-v", f"{volume}:/srv/ts", manager_image)
+           *capability_args(), *published, "-v", f"{volume}:/srv/ts", manager_image)
     try:
         docker("cp", f"{DEMO}{os.sep}.", f"{name}:/opt/demo")
         wait_until(lambda: docker("exec", name, "pgrep", "-x", "sshd",
                                   check=False).returncode == 0, 60, 0.5, "sshd")
-        installed = docker("exec", name, "sha256sum", HELPER).stdout.split()[0]
-        expected = hashlib.sha256((REPO_ROOT / "server" / "helper" / "tsm-provision")
-                                  .read_bytes()).hexdigest()
-        assert installed == expected, ("helper da imagem difere do repositório: reconstrua "
-                                       "com TSM_REBUILD_MANAGER_IMAGE=1")
+        expected = {HELPER: repo_sha256("server", "helper", "tsm-provision"),
+                    GATE: repo_sha256("server", "helper", "tsm-ssh-gate"),
+                    AGENT: pins.AGENT_SHA256[AGENT_PLATFORM]}
+        out = docker("exec", name, "sha256sum", *expected).stdout.split()
+        installed = dict(zip(out[1::2], out[0::2], strict=True))
+        assert installed == expected, ("helper, gate ou agente da imagem diferem do "
+                                       "repositório: reconstrua com TSM_REBUILD_MANAGER_IMAGE=1")
 
         def mapped(port: int) -> int:
             out = docker("port", name, f"{port}/tcp").stdout.strip().splitlines()[0]

@@ -21,6 +21,7 @@ from tests.integration_ssh.conftest import MgrContainer, docker
 pytestmark = [pytest.mark.ssh, pytest.mark.timeout(1800)]
 
 HELPER = "/usr/local/libexec/tsm-provision"
+AGENT = "/usr/local/lib/tsm/mutagen-agent"
 ROOT = "/srv/tsp"
 WS = f"{ROOT}/projects/demo/workspaces"
 KEYS_DIR = "/etc/tsm/authorized_keys"
@@ -115,6 +116,15 @@ def test_create_device_and_idempotency(box):
         "root:root 644 regular file",
     ]
     assert box.sh(f"cat {KEYS_DIR}/{A}") == KEY_A + "\n"
+    agents = f"/home/{A}/.mutagen/agents"
+    assert box.stat(f"/home/{A}/.mutagen", agents, f"{agents}/0.18.1",
+                    f"{agents}/0.18.1/mutagen-agent") == [
+        f"{A}:{A} 700 directory",
+        "root:root 755 directory",
+        "root:root 755 directory",
+        "root:root 777 symbolic link",
+    ]
+    assert box.sh(f"readlink {agents}/0.18.1/mutagen-agent") == AGENT + "\n"
     inspect = box.helper("inspect-device", A, "demo").out
     assert inspect == {
         "ok": True, "account": A, "exists": True, "expired": False,
@@ -223,6 +233,29 @@ def test_planted_symlinks_are_not_followed(box):
     again = box.helper("create-device", A, "demo", key=KEY_A)
     assert again.code == 4
     assert box.stat("/etc") == ["root:root 755 directory"]
+
+
+def test_agent_in_the_home_is_restored_and_planted_links_are_not_followed(box):
+    agents = f"/home/{A}/.mutagen/agents"
+    link = f"{agents}/0.18.1/mutagen-agent"
+    assert box.helper("create-device", A, "demo", key=KEY_A).code == 0
+    # a conta não troca o agente nem o diretório da versão
+    for script in (f"rm -f {link}", f"touch {agents}/0.18.1/x", f"rmdir {agents}/0.18.1"):
+        r = box.c.sh(script, user=A, check=False)
+        assert r.returncode != 0 and "Permission denied" in r.stderr, script
+    # agente copiado como no Mutagen sem pré-instalação → volta a ser o link da imagem
+    box.sh(f"rm {link} && cp {AGENT} {link} && chown -R {A}:{A} {agents}")
+    assert box.helper("create-device", A, "demo", key=KEY_A).code == 0
+    assert box.stat(agents, link) == ["root:root 755 directory", "root:root 777 symbolic link"]
+    assert box.sh(f"readlink {link}") == AGENT + "\n"
+    # a conta é dona de ~/.mutagen: renomeia agents e planta um link para /etc
+    box.sh(f"mv {agents} /home/{A}/.mutagen/old && ln -s /etc {agents}", user=A)
+    etc_before = box.sh("ls -la /etc")
+    planted = box.helper("create-device", A, "demo", key=KEY_A)
+    assert (planted.code, planted.out["error"]) == (4, "system")
+    assert box.sh("ls -la /etc") == etc_before
+    assert box.stat("/etc") == ["root:root 755 directory"]
+    assert not box.sh("ls /etc | grep -x 0.18.1 || true").strip()
 
 
 def test_helper_refuses_non_root(box):

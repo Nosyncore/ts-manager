@@ -9,6 +9,10 @@ Passos:
    que o pacote de agentes contém os agentes exigidos (``linux_arm64``).
 
 Uso: ``python scripts/fetch_mutagen.py [--tools-dir .tools] [--platform windows_amd64]``
+
+Com ``--agent <plataforma> --agent-out <arquivo>``, grava também o agente dessa plataforma
+(``linux_arm64``/``linux_amd64``), conferido pelo hash fixado em ``pins.AGENT_SHA256``,
+para a imagem do servidor.
 """
 
 from __future__ import annotations
@@ -93,13 +97,44 @@ def _agents_in_bundle(bundle: Path) -> set[str]:
         return {m.name for m in tf.getmembers()}
 
 
+def extract_agent(bundle: Path, platform_name: str) -> bytes:
+    """Bytes do agente ``platform_name`` do pacote de agentes, conferidos pelo hash fixado."""
+    expected = pins.AGENT_SHA256.get(platform_name)
+    if expected is None:
+        raise SystemExit(f"agente sem hash fixado: {platform_name}")
+    with tarfile.open(bundle, mode="r:gz") as tf:
+        try:
+            member = tf.getmember(platform_name)
+        except KeyError:
+            raise SystemExit(f"pacote de agentes sem {platform_name}") from None
+        if not member.isfile():
+            raise SystemExit(f"{platform_name}: membro do pacote não é arquivo regular")
+        f = tf.extractfile(member)
+        assert f is not None  # arquivo regular
+        data = f.read()
+    if _sha256(data) != expected:
+        raise SystemExit(f"{platform_name}: hash do agente não confere; abortando")
+    return data
+
+
+def write_agent(bundle: Path, platform_name: str, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(extract_agent(bundle, platform_name))
+    print(f"  agente {platform_name}: hash fixado confere ({out})")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--tools-dir", type=Path, default=REPO_ROOT / ".tools")
     ap.add_argument("--platform", default=None, choices=sorted(pins.ASSETS))
     ap.add_argument("--gpg-key", type=Path, default=None, help="chave pública oficial (opcional)")
     ap.add_argument("--force", action="store_true", help="reinstala mesmo se já existir")
+    ap.add_argument("--agent", default=None, choices=sorted(pins.AGENT_SHA256),
+                    help="também grava o agente desta plataforma (exige --agent-out)")
+    ap.add_argument("--agent-out", type=Path, default=None)
     args = ap.parse_args(argv)
+    if (args.agent is None) != (args.agent_out is None):
+        ap.error("--agent e --agent-out vão juntos")
 
     platform_name = args.platform or pins.host_platform()
     asset = pins.ASSETS[platform_name]
@@ -108,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if exe.exists() and not args.force:
         print(f"já instalado: {exe} (use --force para reinstalar)")
+        if args.agent:
+            write_agent(dest / pins.AGENT_BUNDLE_NAME, args.agent, args.agent_out)
         return 0
 
     print(f"Mutagen v{pins.MUTAGEN_VERSION} [{platform_name}]")
@@ -151,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(dest)
     staging.rename(dest)
     print(f"instalado em {dest}")
+    if args.agent:
+        write_agent(dest / pins.AGENT_BUNDLE_NAME, args.agent, args.agent_out)
     return 0
 
 

@@ -43,6 +43,8 @@ FP_A = KEYS["ed25519"][0]["fingerprint"]
 ACCOUNT = "tsm-d-0123456789ab"
 WS = "/srv/ts/projects/demo/workspaces"
 GATE = f"{WS}/{ACCOUNT}"
+MUTAGEN_DIR = f"/home/{ACCOUNT}/.mutagen"
+AGENT_DIR = f"{MUTAGEN_DIR}/agents/0.18.1"
 KEYS_DIR = "/etc/tsm/authorized_keys"
 CONFIG = {"root": "/srv/ts", "account_prefix": "tsm-d-", "devices_group": "tsm-devices",
           "shared_group": "tsm-readers", "workspace_group": "tsm-ws",
@@ -75,6 +77,7 @@ class FakeSystem:
     calls: list = field(default_factory=list)
     clock: float = 0.0
     next_id: int = 2000
+    fds: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for path in ("/", "/srv", "/srv/ts", "/srv/ts/projects", "/srv/ts/projects/demo",
@@ -205,6 +208,50 @@ class FakeSystem:
             self.calls.append(("rmtree", path))
         for p in [p for p in self.nodes if p == path or p.startswith(path + "/")]:
             del self.nodes[p]
+
+    # operações por descritor: o descritor guarda o caminho do diretório aberto
+
+    def _open(self, path):
+        node = self.nodes.get(path)
+        if node is None or node.kind != "dir":
+            raise OSError("ELOOP" if node else "ENOENT")
+        fd = max(self.fds, default=10) + 1
+        self.fds[fd] = path
+        return fd
+
+    def open_dir(self, path):
+        return self._open(path)
+
+    def open_subdir(self, fd, name):
+        return self._open(posixpath.join(self.fds[fd], name))
+
+    def close(self, fd):
+        del self.fds[fd]
+
+    def lstat_at(self, fd, name):
+        return self.lstat(posixpath.join(self.fds[fd], name))
+
+    def mkdir_at(self, fd, name, mode):
+        self.mkdir(posixpath.join(self.fds[fd], name), mode)
+
+    def set_owner_mode_fd(self, fd, uid, gid, mode):
+        self.set_owner_mode(self.fds[fd], uid, gid, mode)
+
+    def readlink_at(self, fd, name):
+        return self.nodes[posixpath.join(self.fds[fd], name)].data.decode()
+
+    def unlink_at(self, fd, name):
+        path = posixpath.join(self.fds[fd], name)
+        if self.nodes[path].kind == "dir":
+            raise OSError("EISDIR")
+        self.remove_file(path)
+
+    def symlink_at(self, target, fd, name):
+        path = posixpath.join(self.fds[fd], name)
+        self.calls.append(("symlink", path, target))
+        if path in self.nodes:
+            raise OSError("EEXIST")
+        self.nodes[path] = Node("link", 0, 0, 0o777, target.encode())
 
     def getpwnam(self, name):
         return self.users.get(name)
@@ -410,6 +457,13 @@ def test_create_runs_the_exact_commands(system):
         ("run", [H.USERADD, "--user-group", "--create-home", "--shell", "/bin/sh",
                  "--password", "*", "--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT]),
         ("set", f"/home/{ACCOUNT}", uid, uid, "0o700"),
+        ("mkdir", MUTAGEN_DIR, 0o700),
+        ("set", MUTAGEN_DIR, uid, uid, "0o700"),
+        ("mkdir", f"{MUTAGEN_DIR}/agents", 0o755),
+        ("set", f"{MUTAGEN_DIR}/agents", 0, 0, "0o755"),
+        ("mkdir", AGENT_DIR, 0o755),
+        ("set", AGENT_DIR, 0, 0, "0o755"),
+        ("symlink", f"{AGENT_DIR}/mutagen-agent", "/usr/local/lib/tsm/mutagen-agent"),
         ("mkdir", GATE, 0o750),
         ("set", GATE, uid, 1001, "0o750"),
         ("mkdir", f"{GATE}/tree", 0o750),
@@ -420,6 +474,7 @@ def test_create_runs_the_exact_commands(system):
     ]
     assert system.calls[-1] == ("run", [H.LOGGER, "-t", "tsm-provision", "--",
                                         f"create-device {ACCOUNT} ok"])
+    assert system.fds == {}
 
 
 @pytest.fixture
@@ -431,7 +486,91 @@ def test_create_is_idempotent(created_system):
     result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
     assert (result.code, result.out["created"]) == (0, False)
     assert created_system.changes[0] == ("run", [H.USERMOD, "--expiredate", "", ACCOUNT])
-    assert [c[0] for c in created_system.changes[1:]] == ["set"] * 4
+    assert [c[0] for c in created_system.changes[1:]] == ["set"] * 7
+    assert created_system.fds == {}
+
+
+# ------------------------------------------------------------------ agente na conta
+
+
+def agent_node(system: FakeSystem) -> Node:
+    return system.nodes[f"{AGENT_DIR}/mutagen-agent"]
+
+
+def test_agent_layout_after_create(created_system):
+    uid = created_system.users[ACCOUNT].uid
+    nodes = created_system.nodes
+    assert (nodes[MUTAGEN_DIR].uid, nodes[MUTAGEN_DIR].gid, nodes[MUTAGEN_DIR].mode) == \
+        (uid, uid, 0o700)
+    for path in (f"{MUTAGEN_DIR}/agents", AGENT_DIR):
+        assert (nodes[path].uid, nodes[path].gid, nodes[path].mode) == (0, 0, 0o755)
+    assert agent_node(created_system) == Node("link", 0, 0, 0o777,
+                                              b"/usr/local/lib/tsm/mutagen-agent")
+
+
+@pytest.mark.parametrize("planted", [
+    Node("file", 2001, 2001, 0o755, b"\x7fELF agente copiado"),
+    Node("link", 2001, 2001, 0o777, b"/tmp/outro-agente"),
+])
+def test_agent_copied_or_relinked_is_replaced(created_system, planted):
+    created_system.nodes[f"{AGENT_DIR}/mutagen-agent"] = planted
+    for path in (f"{MUTAGEN_DIR}/agents", AGENT_DIR):  # como o Mutagen os deixaria
+        created_system.nodes[path].uid = created_system.users[ACCOUNT].uid
+    assert call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 0
+    changes = created_system.changes
+    assert ("rm", f"{AGENT_DIR}/mutagen-agent") in changes
+    assert changes.index(("set", AGENT_DIR, 0, 0, "0o755")) < changes.index(
+        ("rm", f"{AGENT_DIR}/mutagen-agent"))
+    assert agent_node(created_system).data == b"/usr/local/lib/tsm/mutagen-agent"
+    assert created_system.nodes[AGENT_DIR].uid == 0
+
+
+@pytest.mark.parametrize("component", [MUTAGEN_DIR, f"{MUTAGEN_DIR}/agents", AGENT_DIR])
+def test_planted_link_in_the_agent_path_is_not_followed(system, component):
+    system._useradd(["--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT])
+    uid = system.users[ACCOUNT].uid
+    parts = component.split("/")
+    for depth in range(4, len(parts)):  # diretórios acima do componente plantado
+        system.nodes["/".join(parts[:depth])] = Node("dir", uid, uid, 0o700)
+    system.nodes[component] = Node("link", uid, uid, 0o777, b"/etc")
+    system.nodes["/etc/0.18.1"] = Node("dir")  # alvo que um link seguido alcançaria
+    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    assert (result.code, result.out["error"]) == (4, "system")
+    assert "não é diretório real" in result.out["detail"]
+    touched = [c[1] for c in system.changes if c[0] in ("set", "mkdir", "symlink", "rm")]
+    assert all(not p.startswith(component + "/") and not p.startswith("/etc") for p in touched)
+    assert f"{KEYS_DIR}/{ACCOUNT}" not in system.nodes
+    assert system.fds == {}
+
+
+def test_directory_in_place_of_the_agent_is_a_failure(created_system):
+    created_system.nodes[f"{AGENT_DIR}/mutagen-agent"] = Node("dir", 0, 0, 0o755)
+    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    assert (result.code, result.out["error"]) == (4, "system")
+    assert created_system.fds == {}
+
+
+def test_link_swapped_after_the_check_is_a_failure(created_system, monkeypatch):
+    original = created_system.open_subdir
+
+    def swapped(fd, name):
+        if name == "agents":
+            raise OSError("ELOOP")
+        return original(fd, name)
+
+    monkeypatch.setattr(created_system, "open_subdir", swapped)
+    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    assert (result.code, result.out["detail"]) == (4, "não é diretório real: agents")
+    assert created_system.fds == {}
+
+
+def test_failure_setting_the_owner_closes_the_directory(created_system, monkeypatch):
+    def refuse(fd, uid, gid, mode):
+        raise PermissionError("EPERM")
+
+    monkeypatch.setattr(created_system, "set_owner_mode_fd", refuse)
+    assert call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 4
+    assert created_system.fds == {}
 
 
 def test_create_after_a_failed_attempt_clears_the_expiration(created_system):
