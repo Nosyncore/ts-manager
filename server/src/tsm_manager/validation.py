@@ -17,8 +17,8 @@ from tsm_common.protocol import OP_DELETE, OP_PUT
 from tsm_common.rules import PROJECT_FILE, IgnoreMatcher, ignore_patterns
 from tsm_manager.config import ProjectConfig
 
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
 
 
 class RequestError(ValueError):
@@ -70,10 +70,10 @@ def parse_publish_request(body: Any) -> PublishRequest:
     message = body.get("message") or ""
     if not isinstance(key, str):
         raise RequestError("idempotency_key: esperado texto")
-    if not isinstance(base, dict) or not isinstance(base.get("commit"), str) or not _HEX40.match(
-            base["commit"]):
+    if (not isinstance(base, dict) or not isinstance(base.get("commit"), str)
+            or not _HEX40.fullmatch(base["commit"])):
         raise RequestError("base.commit: esperado sha1 hexadecimal")
-    if not isinstance(rules, str) or not _HEX64.match(rules):
+    if not isinstance(rules, str) or not _HEX64.fullmatch(rules):
         raise RequestError("rules_digest: esperado sha256 hexadecimal")
     if not isinstance(message, str) or len(message) > 2000 or "\0" in message:
         raise RequestError("message: texto de até 2000 caracteres")
@@ -90,7 +90,7 @@ def parse_publish_request(body: Any) -> PublishRequest:
         seen.add(path)
         if op == OP_PUT:
             sha, size = c.get("sha256"), c.get("size")
-            if not isinstance(sha, str) or not _HEX64.match(sha):
+            if not isinstance(sha, str) or not _HEX64.fullmatch(sha):
                 raise RequestError(f"changes[{i}].sha256: esperado sha256 hexadecimal")
             if not isinstance(size, int) or isinstance(size, bool) or size < 0:
                 raise RequestError(f"changes[{i}].size: esperado inteiro >= 0")

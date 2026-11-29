@@ -123,8 +123,8 @@ _V3_MANAGER = {"url", "server_id", "ca_file"}
 _V3_DEVICE = {"id", "fingerprint"}
 _V3_MUTAGEN = {"executable", "ssh_path"}
 _V3_BINDING = {"id", "project_id", "local", "cache"}
-_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-_BINDING_ID_RE = _PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_BINDING_ID_RE = _PROJECT_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 
 
 @dataclass(frozen=True)
@@ -184,7 +184,7 @@ class HomeConfig:
         server_id = _str(mg, "server_id", "manager")
         dev = _check_fields(top["device"], "device", _V3_DEVICE, _V3_DEVICE)
         device_id = _str(dev, "id", "device")
-        if not _ID_RE.match(server_id) or not _ID_RE.match(device_id):
+        if not _ID_RE.fullmatch(server_id) or not _ID_RE.fullmatch(device_id):
             raise ConfigError("manager.server_id ou device.id inválido")
         fp = dev["fingerprint"]
         if not is_fingerprint(fp):
@@ -198,7 +198,7 @@ class HomeConfig:
             where = f"bindings[{i}]"
             b = _check_fields(rb, where, _V3_BINDING, _V3_BINDING)
             bid, pid = _str(b, "id", where), _str(b, "project_id", where)
-            if not _BINDING_ID_RE.match(bid) or not _PROJECT_ID_RE.match(pid):
+            if not _BINDING_ID_RE.fullmatch(bid) or not _PROJECT_ID_RE.fullmatch(pid):
                 raise ConfigError(f"{where}: id ou project_id inválido")
             bindings.append(HomeBinding(bid, pid, _abs(b, "local", where),
                                         _abs(b, "cache", where)))

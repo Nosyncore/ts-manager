@@ -55,7 +55,7 @@ DEFAULT_IGNORES: tuple[str, ...] = (
 VCS_DIRECTORIES: tuple[str, ...] = (".git", ".svn", ".hg", ".bzr", "_darcs")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_ALLOW_RE = re.compile(r"^[A-Za-z0-9._-]+/?$")
+_ALLOW_RE = re.compile(r"[A-Za-z0-9._-]+/?")
 
 
 class RulesError(ValueError):
@@ -84,7 +84,7 @@ def _validate_pattern(p: str) -> str:
 
 
 def _validate_allow(entry: str) -> str:
-    if not isinstance(entry, str) or not _ALLOW_RE.match(entry) or entry.strip("./") == "":
+    if not isinstance(entry, str) or not _ALLOW_RE.fullmatch(entry) or entry.strip("./") == "":
         raise RulesError(
             f"entrada de lista de permitidos inválida {entry!r}: use um nome de primeiro nível, "
             "como 'data/' ou 'ts-project.json'"

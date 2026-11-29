@@ -36,7 +36,7 @@ from tsm_manager.identity.base import (
 )
 
 TOKEN_PREFIX = "tsm-s-"
-_TOKEN_RE = re.compile(rf"^{TOKEN_PREFIX}[A-Za-z0-9_-]{{43}}$")
+_TOKEN_RE = re.compile(rf"{TOKEN_PREFIX}[A-Za-z0-9_-]{{43}}")
 _MAX_SIGNATURE_CHARS = 4096
 
 
@@ -106,7 +106,7 @@ def login(ctx: IdentityContext, challenge_id: str, signature: str) -> IssuedSess
 
 def authenticate(ctx: IdentityContext, token: object) -> Principal:
     """Token → ``Principal``; ``unauthorized`` ou ``session_expired``."""
-    if not isinstance(token, str) or not _TOKEN_RE.match(token):
+    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
         raise unauthorized()
     with ctx.repo.read() as tx:
         session = tx.session_by_token_hash(token_hash(token))

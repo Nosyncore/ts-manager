@@ -16,13 +16,13 @@ from tsm_client.adapters.manager import ManagerClient
 from tsm_client.config import ConfigError
 from tsm_client.login import refusal
 
-_DURATION_RE = re.compile(r"^(\d+)([smhd]?)$")
+_DURATION_RE = re.compile(r"(\d+)([smhd]?)")
 _UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 def parse_duration(text: str) -> int:
     """``30m``, ``24h``, ``7d`` ou segundos → segundos."""
-    m = _DURATION_RE.match(text.strip().lower()) if isinstance(text, str) else None
+    m = _DURATION_RE.fullmatch(text.strip().lower()) if isinstance(text, str) else None
     if not m or int(m.group(1)) <= 0:
         raise ConfigError(f"duração inválida: {text!r} (use 30m, 24h, 7d ou segundos)")
     return int(m.group(1)) * _UNITS[m.group(2)]

@@ -26,7 +26,7 @@ from tsm_client.sessions import MANAGED_SELECTOR, SyncSpec
 
 LIST_TEMPLATE = "{{json .}}"
 _CREATED_RE = re.compile(r"Created session (sync_[A-Za-z0-9]+)")
-_ID_RE = re.compile(r"^sync_[A-Za-z0-9]+$")
+_ID_RE = re.compile(r"sync_[A-Za-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -134,7 +134,7 @@ class MutagenAdapter:
         if not ids:
             return
         for i in ids:
-            if not _ID_RE.match(i):
+            if not _ID_RE.fullmatch(i):
                 raise MutagenError(f"identificador de sessão inválido: {i!r}")
         self._run("sync", verb, *extra, *ids, timeout=timeout)
 

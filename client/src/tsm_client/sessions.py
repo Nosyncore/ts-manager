@@ -41,7 +41,7 @@ REMOTE_BETA_MODES = ("--default-file-mode-beta=0640", "--default-directory-mode-
 # "assume", usa o comportamento padrão da plataforma (POSIX), correto para o Linux.
 REMOTE_ALPHA_PROBE = ("--probe-mode-alpha=assume",)
 
-_BINDING_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_BINDING_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 
 
 class SessionRuleError(ValueError):
@@ -67,7 +67,7 @@ class Binding:
     workspace_group: str | None = None
 
     def __post_init__(self) -> None:
-        if not _BINDING_ID_RE.match(self.id):
+        if not _BINDING_ID_RE.fullmatch(self.id):
             raise SessionRuleError(
                 f"id de vínculo inválido {self.id!r}: use [a-z0-9-], até 48 caracteres"
             )

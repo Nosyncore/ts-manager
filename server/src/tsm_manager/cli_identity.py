@@ -27,13 +27,13 @@ if TYPE_CHECKING:
 
 EXIT_OK, EXIT_FAIL, EXIT_PROBLEMS = 0, 1, 3
 OPERATOR = Actor.operator()
-_DURATION_RE = re.compile(r"^(\d{1,7})([smhd]?)$")
+_DURATION_RE = re.compile(r"(\d{1,7})([smhd]?)")
 _UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86_400}
 
 
 def parse_duration(text: str) -> int:
     """``30m``, ``24h``, ``7d`` ou segundos."""
-    match = _DURATION_RE.match(text.strip().lower())
+    match = _DURATION_RE.fullmatch(text.strip().lower())
     if not match or int(match.group(1)) == 0:
         raise argparse.ArgumentTypeError(f"duração inválida: {text!r} (ex.: 30m, 24h, 7d)")
     return int(match.group(1)) * _UNITS[match.group(2)]

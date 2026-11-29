@@ -22,7 +22,7 @@ from pathlib import Path
 
 from tsm_manager.db.connection import Database, ts, utcnow
 
-_FILE_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
+_FILE_RE = re.compile(r"(\d{4})_([a-z0-9_]+)\.sql")
 _TX_RE = re.compile(r"^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b",
                     re.IGNORECASE | re.MULTILINE)
 
@@ -66,7 +66,7 @@ def load_migrations(files: dict[str, str]) -> tuple[Migration, ...]:
     """Valida e ordena ``{nome do arquivo: SQL}``; versões contíguas a partir de 1."""
     found: list[Migration] = []
     for fname, sql in files.items():
-        m = _FILE_RE.match(fname)
+        m = _FILE_RE.fullmatch(fname)
         if not m:
             raise MigrationError(f"nome de migration inválido: {fname}")
         if _TX_RE.search(sql):

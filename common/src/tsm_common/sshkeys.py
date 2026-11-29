@@ -24,8 +24,8 @@ ED25519_KEY_SIZE = 32
 ED25519_BLOB_SIZE = 4 + len(KEY_TYPE) + 4 + ED25519_KEY_SIZE  # 51
 MAX_LINE_CHARS = 1024
 
-_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
-_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_FINGERPRINT_RE = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 
 
 class PublicKeyError(ValueError):
@@ -46,7 +46,7 @@ def fingerprint_of_blob(blob: bytes) -> str:
 
 
 def is_fingerprint(value: object) -> bool:
-    return isinstance(value, str) and bool(_FINGERPRINT_RE.match(value))
+    return isinstance(value, str) and bool(_FINGERPRINT_RE.fullmatch(value))
 
 
 def _has_control(text: str) -> bool:
@@ -64,7 +64,7 @@ def _read_string(blob: bytes, offset: int) -> tuple[bytes, int]:
 
 
 def _decode_blob(text: str) -> bytes:
-    if not _B64_RE.match(text) or len(text) % 4:
+    if not _B64_RE.fullmatch(text) or len(text) % 4:
         raise PublicKeyError("base64 da chave inválido")
     try:
         blob = base64.b64decode(text, validate=True)

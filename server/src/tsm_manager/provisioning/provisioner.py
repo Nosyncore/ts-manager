@@ -41,8 +41,8 @@ MUTAGEN_DIR_MODE = 0o700
 AGENTS_DIR_MODE = 0o755
 MAX_DETAIL_CHARS = 200
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
-_ACCOUNT_RE = re.compile(r"^tsm-d-[0-9a-f]{12}$")
-_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_ACCOUNT_RE = re.compile(r"tsm-d-[0-9a-f]{12}")
+_PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 _EXIT_KINDS = {2: "invalid", 3: "conflict", 4: "system"}
 
 
@@ -306,9 +306,9 @@ class LocalProvisioner:
             "local-accounts"
 
     def _check(self, account: str, project: str | None = None) -> None:
-        if not _ACCOUNT_RE.match(account):
+        if not _ACCOUNT_RE.fullmatch(account):
             raise ProvisionError("invalid", "conta inválida")
-        if project is not None and not _PROJECT_RE.match(project):
+        if project is not None and not _PROJECT_RE.fullmatch(project):
             raise ProvisionError("invalid", "projeto inválido")
 
     def _state_path(self, account: str) -> Path:

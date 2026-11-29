@@ -71,7 +71,7 @@ class CommitInfo:
     def trailers(self) -> dict[str, str]:
         out: dict[str, str] = {}
         for line in self.message.splitlines():
-            m = re.match(r"^(TSM-[A-Za-z-]+):\s*(.*)$", line)
+            m = re.fullmatch(r"(TSM-[A-Za-z-]+):\s*(.*)", line)
             if m:
                 out[m.group(1)] = m.group(2).strip()
         return out

@@ -34,11 +34,11 @@ from tsm_common.sshkeys import PublicKeyError, parse_public_key
 TRANSPORTS = ("ssh", "local")
 HEADER = "# Gerado pelo tsm a partir da /connection/config do Manager; não editar.\n"
 
-_BINDING_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
-_USER_RE = re.compile(r"^tsm-d-[0-9a-f]{12}$")
-_GROUP_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_BINDING_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+_USER_RE = re.compile(r"tsm-d-[0-9a-f]{12}")
+_GROUP_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-_DNS_RE = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
+_DNS_RE = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})*")
 
 SSH_OPTIONS = (
     ("IdentityFile", "~/.ssh/id_ed25519"),
@@ -117,7 +117,7 @@ def valid_host(host: object) -> str:
         return str(ipaddress.ip_address(host))
     except ValueError:
         pass
-    if not _DNS_RE.match(host):
+    if not _DNS_RE.fullmatch(host):
         raise _fail(f"host inválido: {host!r}")
     return host
 
@@ -148,7 +148,7 @@ def parse_connection(data: object, *, server_id: str, device_id: str,
     if not isinstance(project, str) or not project or (project_id and project != project_id):
         raise _fail(f"project_id {project!r} difere do pedido ({project_id})")
     binding_id = data.get("binding_id")
-    if not isinstance(binding_id, str) or not _BINDING_RE.match(binding_id):
+    if not isinstance(binding_id, str) or not _BINDING_RE.fullmatch(binding_id):
         raise _fail(f"binding_id inválido: {binding_id!r}")
     transport = data.get("transport")
     if transport not in TRANSPORTS:
@@ -166,7 +166,7 @@ def parse_connection(data: object, *, server_id: str, device_id: str,
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise _fail(f"porta inválida: {port!r}")
         user = ssh.get("user")
-        if not isinstance(user, str) or not _USER_RE.match(user):
+        if not isinstance(user, str) or not _USER_RE.fullmatch(user):
             raise _fail(f"conta SSH inválida: {user!r}")
         raw_keys = ssh.get("host_keys")
         if not isinstance(raw_keys, list) or not raw_keys:
@@ -189,7 +189,7 @@ def parse_connection(data: object, *, server_id: str, device_id: str,
     workspace = _path(paths.get("workspace"), remote=remote, what="paths.workspace")
     shared = _path(paths.get("shared"), remote=remote, what="paths.shared")
     group = data.get("workspace_group")
-    if not isinstance(group, str) or not _GROUP_RE.match(group):
+    if not isinstance(group, str) or not _GROUP_RE.fullmatch(group):
         raise _fail(f"workspace_group inválido: {group!r}")
     try:
         rules = ProjectRules.from_dict(data.get("rules"))

@@ -20,7 +20,7 @@ from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
 
-_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")
+_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,62}")
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -116,7 +116,7 @@ def parse_endpoint(spec: str) -> Endpoint:
     if looks_local:
         return Endpoint(None, canonical_local(spec))
     host, _, path = spec.partition(":")
-    if not _HOST_RE.match(host):
+    if not _HOST_RE.fullmatch(host):
         raise PathError(
             f"host SSH inválido {host!r}: use um alias da config gerenciada (sem usuário/porta)"
         )

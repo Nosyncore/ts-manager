@@ -19,7 +19,7 @@ from typing import Any
 
 from tsm_manager.db.connection import Database, ts, utcnow
 
-_KEY_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+_KEY_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 _ACTOR_FIELDS = ("user", "device")
 
 
@@ -45,7 +45,7 @@ class Store:
 
     @staticmethod
     def valid_key(key: str) -> bool:
-        return bool(isinstance(key, str) and _KEY_RE.match(key))
+        return bool(isinstance(key, str) and _KEY_RE.fullmatch(key))
 
     @classmethod
     def _check_key(cls, key: str) -> None:

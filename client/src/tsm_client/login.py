@@ -32,7 +32,7 @@ from tsm_common import protocol as P
 from tsm_common.fsutil import atomic_write_bytes, atomic_write_json
 
 SCOPES = ("pending", "full")
-_TOKEN_RE = re.compile(r"^tsm-s-[A-Za-z0-9_-]{16,128}$")
+_TOKEN_RE = re.compile(r"tsm-s-[A-Za-z0-9_-]{16,128}")
 
 
 class IdentityRefused(Exception):
@@ -86,7 +86,7 @@ class SessionStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             self.clear()
             return None
-        if (not isinstance(data, dict) or not _TOKEN_RE.match(str(data.get("token", "")))
+        if (not isinstance(data, dict) or not _TOKEN_RE.fullmatch(str(data.get("token", "")))
                 or data.get("scope") not in SCOPES):
             self.clear()
             return None
@@ -166,7 +166,7 @@ class SessionAuth:
         if not r.ok:
             raise refusal(r, "login")
         token, scope = r.body.get("token"), r.body.get("scope")
-        if not isinstance(token, str) or not _TOKEN_RE.match(token) or scope not in SCOPES:
+        if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token) or scope not in SCOPES:
             raise ManagerProtocolError("sessão fora do formato na resposta do login")
         if self.device_id is None and isinstance(r.body.get("device_id"), str):
             self.device_id = r.body["device_id"]

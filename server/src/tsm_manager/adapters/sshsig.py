@@ -72,8 +72,8 @@ SELF_CHECK_SIGNATURE = (
 )
 _SELF_CHECK_OTHER_MESSAGE = b"tsm-sshsig-self-check-v1 (alterada)\n"
 
-_ARMOR_LINE_RE = re.compile(rf"^[A-Za-z0-9+/=]{{1,{MAX_ARMOR_LINE}}}$")
-_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_ARMOR_LINE_RE = re.compile(rf"[A-Za-z0-9+/=]{{1,{MAX_ARMOR_LINE}}}")
+_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 log = logging.getLogger("tsm_manager.sshsig")
 
@@ -128,10 +128,10 @@ def normalize_signature(signature: object) -> str | None:
     if len(lines) < 3 or lines[0] != ARMOR_BEGIN or lines[-1] != ARMOR_END:
         return None
     body_lines = lines[1:-1]
-    if not all(_ARMOR_LINE_RE.match(line) for line in body_lines):
+    if not all(_ARMOR_LINE_RE.fullmatch(line) for line in body_lines):
         return None
     body = "".join(body_lines)
-    if not _B64_RE.match(body) or len(body) % 4:
+    if not _B64_RE.fullmatch(body) or len(body) % 4:
         return None
     try:
         raw = base64.b64decode(body, validate=True)

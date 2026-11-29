@@ -50,13 +50,13 @@ from tsm_manager.adapters.sshsig import default_executable
 CONFIG_VERSION = 2
 PROVISIONER_MODES = ("local", "sudo")
 DEFAULT_DATABASE = "manager/manager.db"
-_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 V1_MIGRATION = (
     "config.version 1 (identidade de teste) não é mais aceita; use a version 2: remova "
     "identities e projects[].bindings (usuários, dispositivos e vínculos ficam no banco: "
     "bootstrap-admin, convites e aprovação) e inclua workspace_group e provisioner")
-_GROUP_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_GROUP_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 DAY = 86_400
 # UIDs das contas de dispositivo: dentro da faixa de usuários comuns do login.defs do Ubuntu.
 UID_LIMITS = (1000, 60000)
@@ -180,7 +180,7 @@ def _text(obj: Mapping[str, Any], key: str, where: str, pattern: re.Pattern[str]
     v = obj[key]
     if not isinstance(v, str) or not v:
         raise ManagerConfigError(f"{where}.{key}: esperado texto não vazio")
-    if pattern is not None and not pattern.match(v):
+    if pattern is not None and not pattern.fullmatch(v):
         raise ManagerConfigError(f"{where}.{key}: valor inválido {v!r}")
     return v
 
@@ -244,7 +244,7 @@ def _number(obj: Mapping[str, Any], key: str, where: str, default: float, lo: fl
 
 def _group(obj: Mapping[str, Any], key: str, where: str, default: str | None = None) -> str:
     v = obj.get(key, default)
-    if not isinstance(v, str) or not _GROUP_RE.match(v):
+    if not isinstance(v, str) or not _GROUP_RE.fullmatch(v):
         raise ManagerConfigError(f"{where}.{key}: nome de grupo inválido {v!r}")
     return v
 
@@ -266,7 +266,7 @@ def valid_host(host: object) -> bool:
         return True
     except ValueError:
         pass
-    return all(_HOST_LABEL_RE.match(label) for label in host.split("."))
+    return all(_HOST_LABEL_RE.fullmatch(label) for label in host.split("."))
 
 
 def _ssh(raw: Any) -> SshConfig:

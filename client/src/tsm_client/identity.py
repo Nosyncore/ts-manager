@@ -24,7 +24,7 @@ from tsm_client.home import Home
 from tsm_common.authmsg import AuthMessage, AuthMessageError, parse_expires
 from tsm_common.sshkeys import PublicKeyError, parse_public_key
 
-_SERVER_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_SERVER_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 class ServerMismatch(RefusedError):
@@ -66,7 +66,7 @@ def ensure_device_key(home: Home, keygen: SshKeygen, acl: Acl) -> tuple[DeviceKe
 
 
 def valid_id(value: object, what: str) -> str:
-    if not isinstance(value, str) or not _SERVER_ID_RE.match(value):
+    if not isinstance(value, str) or not _SERVER_ID_RE.fullmatch(value):
         raise ManagerProtocolError(f"{what} ausente ou inválido na resposta do Manager")
     return value
 

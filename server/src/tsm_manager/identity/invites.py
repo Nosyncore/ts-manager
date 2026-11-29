@@ -34,7 +34,7 @@ NEW_USER = "new_user"
 NEW_DEVICE = "new_device"
 BOOTSTRAP = "bootstrap"
 _CODE_CHARS = 26
-_CODE_RE = re.compile(rf"^{PREFIX}[a-z2-7]{{{_CODE_CHARS}}}$")
+_CODE_RE = re.compile(rf"{PREFIX}[a-z2-7]{{{_CODE_CHARS}}}")
 
 OPEN, USED, REVOKED, EXPIRED = "open", "used", "revoked", "expired"
 
@@ -54,7 +54,7 @@ def code_hash(code: object) -> str | None:
     if not isinstance(code, str):
         return None
     normalized = code.strip().lower()
-    if not _CODE_RE.match(normalized):
+    if not _CODE_RE.fullmatch(normalized):
         return None
     return hashlib.sha256(normalized.encode("ascii")).hexdigest()
 

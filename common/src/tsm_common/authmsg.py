@@ -29,10 +29,10 @@ VERSION_LINE = "tsm-auth-v1"
 PURPOSES = ("register", "login")
 NONCE_BYTES = 32
 
-_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _EXPIRES_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-_EXPIRES_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_EXPIRES_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
 
 class AuthMessageError(ValueError):
@@ -46,7 +46,7 @@ def encode_nonce(raw: bytes) -> str:
 
 
 def is_nonce(value: object) -> bool:
-    return isinstance(value, str) and bool(_NONCE_RE.match(value))
+    return isinstance(value, str) and bool(_NONCE_RE.fullmatch(value))
 
 
 def format_expires(moment: datetime) -> str:
@@ -58,7 +58,7 @@ def format_expires(moment: datetime) -> str:
 
 
 def parse_expires(text: str) -> datetime:
-    if not isinstance(text, str) or not _EXPIRES_RE.match(text):
+    if not isinstance(text, str) or not _EXPIRES_RE.fullmatch(text):
         raise AuthMessageError(f"expiração inválida: {text!r}")
     try:
         return datetime.strptime(text, _EXPIRES_FORMAT).replace(tzinfo=UTC)
@@ -78,7 +78,7 @@ class AuthMessage:
     def _check(self) -> None:
         for name in ("server_id", "challenge_id"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not _ID_RE.match(value):
+            if not isinstance(value, str) or not _ID_RE.fullmatch(value):
                 raise AuthMessageError(f"{name} inválido")
         if self.purpose not in PURPOSES:
             raise AuthMessageError(f"propósito inválido: {self.purpose!r}")

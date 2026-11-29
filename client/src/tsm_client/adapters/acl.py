@@ -21,7 +21,7 @@ from typing import Protocol
 from tsm_client.adapters.process import ProcessFailure, ProcRunner, run_process
 
 ICACLS_TIMEOUT_S = 30
-_SID_RE = re.compile(r"^S-1-\d+(-\d+)+$")
+_SID_RE = re.compile(r"S-1-\d+(-\d+)+")
 
 
 class AclError(RuntimeError):
@@ -94,7 +94,7 @@ class WindowsAcl:
     def sid(self) -> str:
         if self._cached is None:
             value = self._sid()
-            if not isinstance(value, str) or not _SID_RE.match(value):
+            if not isinstance(value, str) or not _SID_RE.fullmatch(value):
                 raise AclError(f"SID do usuário inválido: {value!r}")
             self._cached = value
         return self._cached
