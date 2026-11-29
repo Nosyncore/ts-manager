@@ -218,11 +218,13 @@ def test_nested_entries_get_the_workspace_group_and_stay_isolated(box, pcs):
 
 
 MALICIOUS = [
-    ["create-device", "tsm-d-0123456789ab;touch /tmp/pwned", "demo"],
-    ["create-device", "../../etc", "demo"],
-    ["create-device", "root", "demo"],
-    ["create-device", "tsm-manager", "demo"],
-    ["create-device", "tsm-d-0123456789ab", "$(touch /tmp/pwned)"],
+    ["create-device", "tsm-d-0123456789ab;touch /tmp/pwned", "demo", "20001"],
+    ["create-device", "../../etc", "demo", "20001"],
+    ["create-device", "root", "demo", "20001"],
+    ["create-device", "tsm-manager", "demo", "20001"],
+    ["create-device", "tsm-d-0123456789ab", "$(touch /tmp/pwned)", "20001"],
+    ["create-device", "tsm-d-0123456789ab", "demo", "19000"],
+    ["create-disabled-device", "tsm-d-0123456789ab", "demo", "$(touch /tmp/pwned)"],
     ["disable-device", "root"],
     ["delete-device", "tsm-manager", "demo"],
     ["useradd", "x"],

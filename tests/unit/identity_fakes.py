@@ -119,7 +119,7 @@ def audit_events(database) -> list[dict]:
 def seed_user(ctx: IdentityContext, uid: str, *, role: str = "developer",
               status: str = "active", did: str | None = None, device_status: str = "active",
               key: int | None = None, project: str | None = None,
-              invite_kind: str = "new_user") -> tuple[str, str]:
+              invite_kind: str = "new_user", ssh_uid: int | None = None) -> tuple[str, str]:
     """Usuário com um dispositivo (e vínculo, se ``project``) gravados direto no banco."""
     did = did or f"dev-{uid}"
     now = ts(ctx.now())
@@ -134,7 +134,7 @@ def seed_user(ctx: IdentityContext, uid: str, *, role: str = "developer",
                                 used_at=now))
         account = f"tsm-d-{hashlib.sha256(did.encode()).hexdigest()[:12]}"
         tx.insert_device(Device(did, uid, f"pc {did}", pk.openssh, pk.fingerprint,
-                                device_status, account, f"inv-{did}", now))
+                                device_status, account, f"inv-{did}", now, ssh_uid=ssh_uid))
         if project:
             tx.insert_binding(Binding(f"b-{did}", project, did, account, now))
     return uid, did

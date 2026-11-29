@@ -49,7 +49,8 @@ KEYS_DIR = "/etc/tsm/authorized_keys"
 CONFIG = {"root": "/srv/ts", "account_prefix": "tsm-d-", "devices_group": "tsm-devices",
           "shared_group": "tsm-readers", "workspace_group": "tsm-ws",
           "manager_group": "tsm-manager", "keys_dir": KEYS_DIR, "projects": ["demo"],
-          "process_wait_s": 2}
+          "uid_range": [20000, 29999], "process_wait_s": 2}
+UID = 20001
 GIDS = {"root": 0, "tsm-manager": 1001, "tsm-devices": 1100, "tsm-readers": 1101,
         "tsm-ws": 1102}
 
@@ -115,15 +116,30 @@ class FakeSystem:
         if account in self.users:
             return 9, b""
         groups = args[args.index("--groups") + 1].split(",")
-        self.next_id += 1
-        uid = gid = self.next_id
-        self.groups[account] = [gid, set()]
+        if "--uid" in args:
+            uid = int(args[args.index("--uid") + 1])
+            if any(u.uid == uid for u in self.users.values()):
+                return 4, b""
+        else:
+            self.next_id += 1
+            uid = self.next_id
+        gid = int(args[args.index("--gid") + 1]) if "--gid" in args else uid
+        if "--gid" not in args:
+            self.groups[account] = [gid, set()]
         for g in groups:
             self.groups[g][1].add(account)
         home = f"/home/{account}"
         self.users[account] = H.PwEntry(account, uid, gid, home)
         self.nodes[home] = Node("dir", uid, gid, 0o750)
-        self.shadow[account] = None
+        self.shadow[account] = (int(args[args.index("--expiredate") + 1])
+                                if "--expiredate" in args else None)
+        return 0, b""
+
+    def _groupadd(self, args):
+        gid, name = int(args[1]), args[2]
+        if name in self.groups or any(g == gid for g, _ in self.groups.values()):
+            return 4, b""
+        self.groups[name] = [gid, set()]
         return 0, b""
 
     def _usermod(self, args):
@@ -260,6 +276,12 @@ class FakeSystem:
         group = self.groups.get(name)
         return None if group is None else group[0]
 
+    def getpwuid(self, uid):
+        return next((u for u in self.users.values() if u.uid == uid), None)
+
+    def getgrgid(self, gid):
+        return next((g for g, (i, _) in self.groups.items() if i == gid), None)
+
     def user_groups(self, name):
         user = self.users.get(name)
         if user is None:
@@ -309,7 +331,7 @@ def system() -> FakeSystem:
 
 
 def created(system: FakeSystem, key: str = KEY_A) -> FakeSystem:
-    assert call(system, "create-device", ACCOUNT, "demo", key=key + "\n").code == 0
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=key + "\n").code == 0
     system.calls.clear()
     return system
 
@@ -330,7 +352,9 @@ def test_config_is_parsed():
     {"keys_dir": "/etc/tsm/a b"}, {"account_prefix": "tsm-d"}, {"account_prefix": "Tsm-"},
     {"devices_group": "Root"}, {"manager_group": "a;b"}, {"projects": []},
     {"projects": ["../x"]}, {"projects": "demo"}, {"process_wait_s": 0},
-    {"process_wait_s": True}, {"process_wait_s": 500}, {"extra": 1},
+    {"process_wait_s": True}, {"process_wait_s": 500}, {"extra": 1}, {"root": "/srv/ts\n"},
+    {"account_prefix": "tsm-d-\n"}, {"devices_group": "tsm-devices\n"},
+    {"projects": ["demo\n"]},
 ])
 def test_invalid_config_is_a_system_failure(change):
     raw = {**CONFIG, **change}
@@ -356,10 +380,10 @@ def test_missing_config_field():
 @pytest.mark.parametrize("account", [
     "tsm-d-0123456789ab; rm -rf /", "../../etc/passwd", "root", "tsm-d-0123456789AB",
     "tsm-d-0123", "tsm-d-0123456789abc", "tsm-x-0123456789ab", "tsm-d-0123456789a\n",
-    "-tsm-d-0123456789ab", "tsm-d-0123456789ab/../x", "",
+    "-tsm-d-0123456789ab", "tsm-d-0123456789ab/../x", "", "tsm-d-0123456789ab\n",
 ])
 def test_invalid_account_is_refused_without_effect(system, account):
-    for verb, extra in (("create-device", ["demo"]), ("disable-device", []),
+    for verb, extra in (("create-device", ["demo", str(UID)]), ("disable-device", []),
                         ("delete-device", ["demo"]), ("inspect-device", ["demo"])):
         result = call(system, verb, account, *extra, key=KEY_A)
         assert (result.code, result.out["error"]) == (2, "invalid")
@@ -368,9 +392,9 @@ def test_invalid_account_is_refused_without_effect(system, account):
     assert all(line[-1].split()[1] == "-" for line in logged)
 
 
-@pytest.mark.parametrize("project", ["outro", "../demo", "Demo", "demo;id", "/srv"])
+@pytest.mark.parametrize("project", ["outro", "../demo", "Demo", "demo;id", "/srv", "demo\n"])
 def test_project_outside_the_list_is_refused(system, project):
-    assert call(system, "create-device", ACCOUNT, project, key=KEY_A).code == 2
+    assert call(system, "create-device", ACCOUNT, project, str(UID), key=KEY_A).code == 2
     assert system.changes == []
 
 
@@ -424,6 +448,7 @@ BAD_KEYS = {
     "opções": f"restrict {KEY_A}\n".encode(),
     "duas linhas": f"{KEY_A}\n{KEY_B}\n".encode(),
     "crlf": f"{KEY_A}\r\n".encode(),
+    "linha em branco a mais": f"{KEY_A}\n\n".encode(),
     "espaço antes": f" {KEY_A}".encode(),
     "vazia": b"",
     "longa": b"ssh-ed25519 " + b"A" * 2000,
@@ -441,7 +466,7 @@ BAD_KEYS = {
 def test_invalid_keys_are_refused(system, name):
     with pytest.raises(H.Invalid):
         H.parse_key(BAD_KEYS[name])
-    assert call(system, "create-device", ACCOUNT, "demo", key=BAD_KEYS[name]).code == 2
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=BAD_KEYS[name]).code == 2
     assert system.changes == []
 
 
@@ -449,13 +474,16 @@ def test_invalid_keys_are_refused(system, name):
 
 
 def test_create_runs_the_exact_commands(system):
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A + "\n")
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A + "\n")
     assert (result.code, result.out) == (0, {"ok": True, "account": ACCOUNT,
                                              "created": True})
-    uid = system.users[ACCOUNT].uid
+    uid = UID
+    assert system.users[ACCOUNT] == H.PwEntry(ACCOUNT, UID, UID, f"/home/{ACCOUNT}")
     assert system.changes == [
-        ("run", [H.USERADD, "--user-group", "--create-home", "--shell", "/bin/sh",
-                 "--password", "*", "--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT]),
+        ("run", [H.GROUPADD, "--gid", "20001", ACCOUNT]),
+        ("run", [H.USERADD, "--uid", "20001", "--gid", "20001", "--create-home", "--shell",
+                 "/bin/sh", "--password", "*", "--groups", "tsm-devices,tsm-readers,tsm-ws",
+                 ACCOUNT]),
         ("set", f"/home/{ACCOUNT}", uid, uid, "0o700"),
         ("mkdir", MUTAGEN_DIR, 0o700),
         ("set", MUTAGEN_DIR, uid, uid, "0o700"),
@@ -483,7 +511,7 @@ def created_system(system) -> FakeSystem:
 
 
 def test_create_is_idempotent(created_system):
-    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["created"]) == (0, False)
     assert created_system.changes[0] == ("run", [H.USERMOD, "--expiredate", "", ACCOUNT])
     assert [c[0] for c in created_system.changes[1:]] == ["set"] * 7
@@ -516,7 +544,7 @@ def test_agent_copied_or_relinked_is_replaced(created_system, planted):
     created_system.nodes[f"{AGENT_DIR}/mutagen-agent"] = planted
     for path in (f"{MUTAGEN_DIR}/agents", AGENT_DIR):  # como o Mutagen os deixaria
         created_system.nodes[path].uid = created_system.users[ACCOUNT].uid
-    assert call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 0
+    assert call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 0
     changes = created_system.changes
     assert ("rm", f"{AGENT_DIR}/mutagen-agent") in changes
     assert changes.index(("set", AGENT_DIR, 0, 0, "0o755")) < changes.index(
@@ -527,14 +555,14 @@ def test_agent_copied_or_relinked_is_replaced(created_system, planted):
 
 @pytest.mark.parametrize("component", [MUTAGEN_DIR, f"{MUTAGEN_DIR}/agents", AGENT_DIR])
 def test_planted_link_in_the_agent_path_is_not_followed(system, component):
-    system._useradd(["--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT])
+    system._useradd(["--uid", str(UID), "--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT])
     uid = system.users[ACCOUNT].uid
     parts = component.split("/")
     for depth in range(4, len(parts)):  # diretórios acima do componente plantado
         system.nodes["/".join(parts[:depth])] = Node("dir", uid, uid, 0o700)
     system.nodes[component] = Node("link", uid, uid, 0o777, b"/etc")
     system.nodes["/etc/0.18.1"] = Node("dir")  # alvo que um link seguido alcançaria
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["error"]) == (4, "system")
     assert "não é diretório real" in result.out["detail"]
     touched = [c[1] for c in system.changes if c[0] in ("set", "mkdir", "symlink", "rm")]
@@ -545,7 +573,7 @@ def test_planted_link_in_the_agent_path_is_not_followed(system, component):
 
 def test_directory_in_place_of_the_agent_is_a_failure(created_system):
     created_system.nodes[f"{AGENT_DIR}/mutagen-agent"] = Node("dir", 0, 0, 0o755)
-    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["error"]) == (4, "system")
     assert created_system.fds == {}
 
@@ -559,7 +587,7 @@ def test_link_swapped_after_the_check_is_a_failure(created_system, monkeypatch):
         return original(fd, name)
 
     monkeypatch.setattr(created_system, "open_subdir", swapped)
-    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["detail"]) == (4, "não é diretório real: agents")
     assert created_system.fds == {}
 
@@ -569,26 +597,26 @@ def test_failure_setting_the_owner_closes_the_directory(created_system, monkeypa
         raise PermissionError("EPERM")
 
     monkeypatch.setattr(created_system, "set_owner_mode_fd", refuse)
-    assert call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 4
+    assert call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 4
     assert created_system.fds == {}
 
 
 def test_create_after_a_failed_attempt_clears_the_expiration(created_system):
     call(created_system, "disable-device", ACCOUNT)
-    assert call(created_system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 0
+    assert call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 0
     assert created_system.shadow[ACCOUNT] is None
     assert created_system.nodes[f"{KEYS_DIR}/{ACCOUNT}"].data == (KEY_A + "\n").encode()
 
 
 def test_create_with_another_key_is_a_conflict(created_system):
-    result = call(created_system, "create-device", ACCOUNT, "demo", key=KEY_B)
+    result = call(created_system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_B)
     assert (result.code, result.out["error"]) == (3, "conflict")
     assert created_system.changes == []
 
 
 def test_create_completes_a_partial_account(system):
-    system._useradd(["--groups", "tsm-devices", ACCOUNT])
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    system._useradd(["--uid", str(UID), "--groups", "tsm-devices", ACCOUNT])
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["created"]) == (0, False)
     assert ("run", [H.USERMOD, "--append", "--groups", "tsm-readers,tsm-ws", ACCOUNT]) \
         in system.changes
@@ -605,14 +633,14 @@ def test_create_requires_a_safe_workspaces_directory(system, setup):
         system.nodes[WS].mode = 0o777
     else:
         system.nodes["/srv/ts/projects/demo"] = Node("link")
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["error"]) == (4, "system")
     assert system.changes == []
 
 
 def test_planted_symlink_gate_is_not_followed(system):
     system.nodes[GATE] = Node("link")
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert result.code == 4
     assert not any(c[0] == "set" and c[1] == GATE for c in system.calls)
     assert f"{KEYS_DIR}/{ACCOUNT}" not in system.nodes
@@ -621,27 +649,27 @@ def test_planted_symlink_gate_is_not_followed(system):
 def test_planted_symlink_key_file_is_refused(system):
     system.nodes[KEYS_DIR] = Node("dir")
     system.nodes[f"{KEYS_DIR}/{ACCOUNT}"] = Node("link")
-    system._useradd(["--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT])
-    assert call(system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 4
+    system._useradd(["--uid", str(UID), "--groups", "tsm-devices,tsm-readers,tsm-ws", ACCOUNT])
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 4
     assert not any(c[0] == "write" for c in system.calls)
 
 
 @pytest.mark.parametrize("group", ["tsm-ws", "tsm-manager", "tsm-devices"])
 def test_create_requires_the_fixed_groups(system, group):
     del system.groups[group]
-    assert call(system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 4
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 4
     assert system.changes == []
 
 
 def test_useradd_failure_is_a_system_failure(system):
     system.fail["useradd"] = 1
-    result = call(system, "create-device", ACCOUNT, "demo", key=KEY_A)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
     assert (result.code, result.out["detail"]) == (4, "useradd falhou (1)")
 
 
 def test_account_missing_after_useradd(system, monkeypatch):
     monkeypatch.setattr(system, "_useradd", lambda args: (0, b""))
-    assert call(system, "create-device", ACCOUNT, "demo", key=KEY_A).code == 4
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 4
 
 
 # ------------------------------------------------------------------ disable / enable
@@ -729,12 +757,21 @@ def test_inspect_after_create(created_system):
     created_system.procs[ACCOUNT] = 2
     result = call(created_system, "inspect-device", ACCOUNT, "demo")
     assert result.out == {
-        "ok": True, "account": ACCOUNT, "exists": True, "expired": False,
+        "ok": True, "account": ACCOUNT, "exists": True, "uid": UID, "gid": UID,
+        "expired": False,
         "groups": sorted([ACCOUNT, "tsm-devices", "tsm-readers", "tsm-ws"]),
         "key_fingerprint": FP_A, "processes": 2,
-        "home": {"owner": ACCOUNT, "group": ACCOUNT, "mode": "0o700"},
-        "gate": {"owner": ACCOUNT, "group": "tsm-manager", "mode": "0o750"},
-        "tree": {"owner": ACCOUNT, "group": "tsm-ws", "mode": "0o750"},
+        "home": {"owner": ACCOUNT, "group": ACCOUNT, "uid": UID, "gid": UID, "mode": "0o700"},
+        "gate": {"owner": ACCOUNT, "group": "tsm-manager", "uid": UID, "gid": 1001,
+                 "mode": "0o750"},
+        "tree": {"owner": ACCOUNT, "group": "tsm-ws", "uid": UID, "gid": 1102,
+                 "mode": "0o750"},
+        "agent": {
+            "mutagen": {"kind": "dir", "uid": UID, "gid": UID, "mode": "0o700"},
+            "agents": {"kind": "dir", "uid": 0, "gid": 0, "mode": "0o755"},
+            "version": {"kind": "dir", "uid": 0, "gid": 0, "mode": "0o755"},
+            "link": {"kind": "link", "target": "/usr/local/lib/tsm/mutagen-agent"},
+        },
     }
     assert created_system.changes == []
 
@@ -746,6 +783,64 @@ def test_inspect_after_disable_and_for_missing_account(created_system):
     other = "tsm-d-ffffffffffff"
     out = call(created_system, "inspect-device", other, "demo").out
     assert (out["exists"], out["groups"], out["gate"], out["home"]) == (False, [], None, None)
+    assert (out["uid"], out["gid"], out["tree"], out["agent"]) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("component, expected", [
+    (MUTAGEN_DIR, {"mutagen": None, "agents": None, "version": None, "link": None}),
+    (f"{MUTAGEN_DIR}/agents", {"agents": None, "version": None, "link": None}),
+    (AGENT_DIR, {"version": None, "link": None}),
+    (f"{AGENT_DIR}/mutagen-agent", {"link": None}),
+])
+def test_inspect_reports_a_missing_agent_component(created_system, component, expected):
+    created_system.remove_tree(component, record=False)
+    agent = call(created_system, "inspect-device", ACCOUNT, "demo").out["agent"]
+    assert {k: agent[k] for k in expected} == expected
+
+
+@pytest.mark.parametrize("component, key", [
+    (MUTAGEN_DIR, "mutagen"), (f"{MUTAGEN_DIR}/agents", "agents"), (AGENT_DIR, "version"),
+])
+def test_inspect_does_not_follow_a_planted_link_in_the_agent_path(created_system, component,
+                                                                   key):
+    created_system.remove_tree(component, record=False)
+    created_system.nodes[component] = Node("link", UID, UID, 0o777, b"/etc")
+    created_system.nodes["/etc/agents"] = Node("dir")
+    created_system.nodes["/etc/0.18.1"] = Node("dir")
+    agent = call(created_system, "inspect-device", ACCOUNT, "demo").out["agent"]
+    assert agent[key] == {"kind": "link", "uid": UID, "gid": UID, "mode": "0o777"}
+    assert agent["link"] is None
+    assert created_system.fds == {}
+
+
+def test_inspect_reports_a_copied_agent_and_a_swapped_directory(created_system, monkeypatch):
+    created_system.nodes[f"{AGENT_DIR}/mutagen-agent"] = Node("file", UID, UID, 0o755)
+    agent = call(created_system, "inspect-device", ACCOUNT, "demo").out["agent"]
+    assert agent["link"] == {"kind": "file", "target": None}
+    original = created_system.open_subdir
+
+    def swapped(fd, name):
+        if name == "agents":
+            raise OSError("ELOOP")
+        return original(fd, name)
+
+    monkeypatch.setattr(created_system, "open_subdir", swapped)
+    agent = call(created_system, "inspect-device", ACCOUNT, "demo").out["agent"]
+    assert agent["agents"]["kind"] == "other" and agent["version"] is None
+    assert created_system.fds == {}
+
+
+def test_inspect_with_an_unreadable_home(created_system):
+    created_system.nodes[f"/home/{ACCOUNT}"] = Node("link")
+    agent = call(created_system, "inspect-device", ACCOUNT, "demo").out["agent"]
+    assert agent == {"mutagen": None, "agents": None, "version": None, "link": None}
+
+
+def test_inspect_does_not_look_under_a_gate_that_is_a_link(system):
+    system.nodes[GATE] = Node("link")
+    system.nodes[f"{GATE}/tree"] = Node("dir", 7, 7, 0o755)
+    out = call(system, "inspect-device", ACCOUNT, "demo").out
+    assert (out["gate"], out["tree"]) == (None, None)
 
 
 def test_inspect_reports_an_invalid_installed_key(created_system):
@@ -780,7 +875,7 @@ def test_logger_failure_does_not_change_the_result(system, monkeypatch):
 
 
 def test_main_reads_at_most_the_key_limit(system):
-    result = call(system, "create-device", ACCOUNT, "demo", key=b"A" * 5000)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=b"A" * 5000)
     assert result.code == 2
 
 
@@ -838,3 +933,190 @@ def test_real_system_accounts():
     assert real.getgrnam("tsm-grupo-inexistente") is None
     assert real.user_groups("tsm-d-000000000000") == []
     assert real.group_name(os.getgid()) in real.user_groups(me)
+
+
+# ------------------------------------------------------------------ UID fixo
+
+
+@pytest.mark.parametrize("value, detail", [
+    ("19999", "UID fora da faixa 20000-29999"), ("30000", "UID fora da faixa 20000-29999"),
+    ("0", "UID inválido"), ("-1", "UID inválido"), ("020001", "UID inválido"),
+    ("2e4", "UID inválido"), ("20001 ", "UID inválido"), ("", "UID inválido"),
+    ("1" * 11, "UID inválido"), ("20001" + chr(10), "UID inválido"),
+])
+def test_uid_outside_the_range_or_malformed_is_refused(system, value, detail):
+    for verb, key in (("create-device", KEY_A), ("create-disabled-device", None)):
+        result = call(system, verb, ACCOUNT, "demo", value, key=key)
+        assert (result.code, result.out["detail"]) == (2, detail)
+    assert system.changes == []
+
+
+@pytest.mark.parametrize("change", [
+    {"uid_range": None}, {"uid_range": [20000]}, {"uid_range": [20000, "29999"]},
+    {"uid_range": [999, 29999]}, {"uid_range": [20000, 60001]}, {"uid_range": [2, 1]},
+    {"uid_range": [False, 29999]},
+])
+def test_invalid_uid_range_in_the_config(change):
+    with pytest.raises(H.Failure, match="uid_range"):
+        H.parse_config(json.dumps({**CONFIG, **change}))
+
+
+def test_config_requires_the_uid_range():
+    assert H.parse_config(json.dumps(CONFIG)).uid_range == (20000, 29999)
+    with pytest.raises(H.Failure, match="uid_range"):
+        H.parse_config(json.dumps({k: v for k, v in CONFIG.items() if k != "uid_range"}))
+
+
+def _add_user(system, name, uid, gid=None):
+    gid = uid if gid is None else gid
+    system.users[name] = H.PwEntry(name, uid, gid, f"/home/{name}")
+    system.groups.setdefault(name, [uid, set()])
+    system.nodes[f"/home/{name}"] = Node("dir", uid, gid, 0o700)
+
+
+def _home_of_another_owner(system):
+    _add_user(system, ACCOUNT, UID)
+    system.nodes[f"/home/{ACCOUNT}"].uid = 1005
+
+
+def _tree_of_another_owner(system):
+    system.nodes[GATE] = Node("dir", UID, 1001, 0o750)
+    system.nodes[f"{GATE}/tree"] = Node("dir", 1005, 1102, 0o750)
+
+
+@pytest.mark.parametrize("verb", ["create-device", "create-disabled-device"])
+@pytest.mark.parametrize("setup, detail", [
+    (lambda s: _add_user(s, ACCOUNT, 20005),
+     "conta existente com outro UID (20005, esperado 20001)"),
+    (lambda s: _add_user(s, "tsm-d-ffffffffffff", UID),
+     "UID 20001 pertence a outra conta (tsm-d-ffffffffffff)"),
+    (lambda s: s.groups.__setitem__("intruso", [UID, set()]),
+     "GID 20001 pertence a outro grupo (intruso)"),
+    (lambda s: s.groups.__setitem__(ACCOUNT, [20009, set()]),
+     f"grupo {ACCOUNT} com outro GID (20009, esperado 20001)"),
+    (lambda s: _add_user(s, ACCOUNT, UID, gid=1102),
+     "grupo primário da conta com outro GID (1102, esperado 20001)"),
+    (lambda s: s.nodes.__setitem__(GATE, Node("dir", 1005, 1001, 0o750)),
+     f"{GATE} com outro dono (1005, esperado 20001)"),
+    (_tree_of_another_owner, f"{GATE}/tree com outro dono (1005, esperado 20001)"),
+    (_home_of_another_owner, f"/home/{ACCOUNT} com outro dono (1005, esperado 20001)"),
+])
+def test_divergent_identity_or_owner_is_a_conflict_without_changes(system, verb, setup,
+                                                                    detail):
+    setup(system)
+    result = call(system, verb, ACCOUNT, "demo", str(UID),
+                  key=KEY_A if verb == "create-device" else None)
+    assert (result.code, result.out["error"], result.out["detail"]) == (3, "conflict", detail)
+    assert system.changes == []
+
+
+def test_directories_left_by_an_interrupted_create_are_adopted(system):
+    system.nodes[GATE] = Node("dir", 0, 0, 0o700)  # mkdir feito, chown não
+    system.nodes[f"{GATE}/tree"] = Node("dir", 0, 0, 0o700)
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 0
+    gate = system.nodes[GATE]
+    assert (gate.uid, gate.gid, gate.mode) == (UID, 1001, 0o750)
+    assert system.nodes[f"{GATE}/tree"].uid == UID
+
+
+def test_existing_group_with_the_right_gid_is_reused(system):
+    system.groups[ACCOUNT] = [UID, set()]
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A).code == 0
+    assert not any(c[1][0] == H.GROUPADD for c in system.changes if c[0] == "run")
+
+
+def test_existing_workspace_with_the_account_uid_is_kept(system):
+    """Contêiner recriado: a conta não existe, mas o portão e o tree/ do volume têm o UID."""
+    system.nodes[GATE] = Node("dir", UID, 1001, 0o750)
+    system.nodes[f"{GATE}/tree"] = Node("dir", UID, 1102, 0o750)
+    system.nodes[f"{GATE}/tree/a.lua"] = Node("file", UID, 1102, 0o640)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
+    assert (result.code, result.out["created"]) == (0, True)
+    assert system.nodes[f"{GATE}/tree/a.lua"].uid == UID
+    assert ("mkdir", GATE, 0o750) not in system.changes
+
+
+def test_useradd_without_the_requested_uid_is_a_failure(system, monkeypatch):
+    original = system._useradd
+
+    def wrong(args):
+        args = list(args)
+        args[args.index("--uid") + 1] = "20777"
+        return original(args)
+
+    monkeypatch.setattr(system, "_useradd", wrong)
+    result = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A)
+    assert (result.code, result.out["detail"]) == (
+        4, "conta não aparece com o UID pedido depois do useradd")
+
+
+# ------------------------------------------------------------------ create-disabled-device
+
+
+def test_create_disabled_of_a_new_account_is_born_expired(system):
+    system.nodes[KEYS_DIR] = Node("dir")
+    system.nodes[f"{KEYS_DIR}/{ACCOUNT}"] = Node("file", data=(KEY_A + "\n").encode())
+    result = call(system, "create-disabled-device", ACCOUNT, "demo", str(UID))
+    assert (result.code, result.out) == (0, {"ok": True, "account": ACCOUNT, "created": True})
+    runs = [c[1] for c in system.changes if c[0] == "run"]
+    assert system.changes[0] == ("rm", f"{KEYS_DIR}/{ACCOUNT}")
+    assert runs[:3] == [
+        [H.GROUPADD, "--gid", "20001", ACCOUNT],
+        [H.USERADD, "--uid", "20001", "--gid", "20001", "--create-home", "--shell", "/bin/sh",
+         "--password", "*", "--groups", "tsm-devices,tsm-readers,tsm-ws", "--expiredate", "1",
+         ACCOUNT],
+        [H.PKILL, "-KILL", "-u", ACCOUNT],
+    ]
+    assert system.shadow[ACCOUNT] == 1
+    assert f"{KEYS_DIR}/{ACCOUNT}" not in system.nodes
+    assert not any(c[0] == "write" for c in system.changes)
+    out = call(system, "inspect-device", ACCOUNT, "demo").out
+    assert (out["expired"], out["key_fingerprint"], out["uid"]) == (True, None, UID)
+    assert out["gate"]["uid"] == out["tree"]["uid"] == UID
+    assert out["agent"]["link"] == {"kind": "link",
+                                    "target": "/usr/local/lib/tsm/mutagen-agent"}
+
+
+def test_create_disabled_of_an_active_account_expires_and_kills(created_system):
+    created_system.procs[ACCOUNT] = 2
+    result = call(created_system, "create-disabled-device", ACCOUNT, "demo", str(UID))
+    assert (result.code, result.out["created"]) == (0, False)
+    assert created_system.changes[:3] == [
+        ("rm", f"{KEYS_DIR}/{ACCOUNT}"),
+        ("run", [H.USERMOD, "--expiredate", "1", ACCOUNT]),
+        ("run", [H.PKILL, "-KILL", "-u", ACCOUNT]),
+    ]
+    assert created_system.shadow[ACCOUNT] == 1 and created_system.procs[ACCOUNT] == 0
+    assert f"{KEYS_DIR}/{ACCOUNT}" not in created_system.nodes
+
+
+def test_create_disabled_is_idempotent(system):
+    assert call(system, "create-disabled-device", ACCOUNT, "demo", str(UID)).code == 0
+    system.calls.clear()
+    result = call(system, "create-disabled-device", ACCOUNT, "demo", str(UID))
+    assert (result.code, result.out["created"]) == (0, False)
+    assert system.shadow[ACCOUNT] == 1
+    assert not any(c[0] in ("mkdir", "symlink", "write") for c in system.changes)
+
+
+def test_create_disabled_fails_when_processes_survive(created_system):
+    created_system.procs[ACCOUNT] = 1
+    created_system.stubborn.add(ACCOUNT)
+    result = call(created_system, "create-disabled-device", ACCOUNT, "demo", str(UID))
+    assert (result.code, result.out["detail"]) == (4, "1 processo(s) da conta não terminaram")
+    assert created_system.shadow[ACCOUNT] == 1
+
+
+def test_create_disabled_ignores_the_standard_input(system):
+    result = call(system, "create-disabled-device", ACCOUNT, "demo", str(UID), key=KEY_A)
+    assert result.code == 0
+    assert f"{KEYS_DIR}/{ACCOUNT}" not in system.nodes
+
+
+@pytest.mark.skipif(os.name == "nt", reason="contas POSIX")
+def test_real_system_lookups_by_id():
+    real = H.RealSystem()
+    assert real.getpwuid(os.getuid()).uid == os.getuid()
+    assert real.getgrgid(os.getgid()) == real.group_name(os.getgid())
+    assert real.getpwuid(59_999) is None
+    assert real.getgrgid(59_998) is None

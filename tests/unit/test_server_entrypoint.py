@@ -54,6 +54,8 @@ SSHD_ARGV = ["/usr/sbin/sshd", "-D", "-e"]
 SERVE_ARGV = ["/opt/tsm-venv/bin/tsm-manager", "serve", "--config", "/srv/ts/etc/manager.json"]
 MIGRATE_ARGV = ["/opt/tsm-venv/bin/tsm-manager", "migrate", "--config",
                 "/srv/ts/etc/manager.json"]
+RECONCILE_ARGV = ["/opt/tsm-venv/bin/tsm-manager", "reconcile", "--config",
+                  "/srv/ts/etc/manager.json"]
 
 
 @dataclass
@@ -458,7 +460,8 @@ def test_config_generates_the_helper_config():
     sys_.nodes["/etc/tsm/.provision.json.tmp"] = Node("file", 0, 0, 0o600, b"resto")
     assert E.prepare(sys_, io.StringIO(), require_config=True) is True
     template = json.loads(TEMPLATE_PATH.read_text("utf-8"))
-    data = (json.dumps({**template, "projects": ["demo", "otserv"]}, indent=2) + "\n").encode()
+    data = (json.dumps({**template, "projects": ["demo", "otserv"],
+                        "uid_range": [20000, 29999]}, indent=2) + "\n").encode()
     assert sys_.changes == [("unlink", "/etc/tsm/.provision.json.tmp"),
                             ("write", "/etc/tsm/.provision.json.tmp", 0o644),
                             ("rename", "/etc/tsm/.provision.json.tmp",
@@ -467,6 +470,50 @@ def test_config_generates_the_helper_config():
     assert (node.kind, node.uid, node.gid, node.mode, node.data) == ("file", 0, 0, 0o644, data)
     cfg = HELPER.parse_config(data.decode())
     assert cfg.projects == ("demo", "otserv") and cfg.root == "/srv/ts"
+    assert cfg.uid_range == (20000, 29999)
+
+
+def test_uid_range_of_the_config_goes_to_the_helper():
+    sys_ = ready()
+    sys_.nodes["/srv/ts/etc/manager.json"].data = json.dumps(
+        {**CONFIG, "provisioner": {"mode": "sudo", "uid_range": [30000, 30100]}}).encode()
+    assert E.prepare(sys_, io.StringIO(), require_config=True) is True
+    data = sys_.nodes["/etc/tsm/provision.json"].data.decode()
+    assert HELPER.parse_config(data).uid_range == (30000, 30100)
+
+
+@pytest.mark.parametrize(("value", "fragment"), [
+    ([20000], "deve ser [início, fim]"),
+    ("20000-29999", "deve ser [início, fim]"),
+    ([20000, "29999"], "deve ser [início, fim]"),
+    ([True, 29999], "deve ser [início, fim]"),
+    ([999, 29999], "1000 <= início <= fim <= 60000"),
+    ([20000, 60001], "1000 <= início <= fim <= 60000"),
+    ([29999, 20000], "1000 <= início <= fim <= 60000"),
+    ([18000, 20000], "uid_range 18000-20000 contém o ID fixo 19000 da imagem"),
+    ([19002, 19002], "contém o ID fixo 19002 da imagem"),
+])
+def test_invalid_uid_range_is_refused(value, fragment):
+    sys_ = ready()
+    sys_.nodes["/srv/ts/etc/manager.json"].data = json.dumps(
+        {**CONFIG, "provisioner": {"mode": "sudo", "uid_range": value}}).encode()
+    assert fragment in refused(sys_)
+    assert "/etc/tsm/provision.json" not in sys_.nodes
+
+
+def test_provisioner_that_is_not_an_object_uses_the_default_range():
+    template = json.loads(TEMPLATE_PATH.read_text("utf-8"))
+    data = E.provision_for({**CONFIG, "provisioner": "sudo"}, template)
+    assert json.loads(data)["uid_range"] == [20000, 29999]
+
+
+def test_reserved_ids_skip_what_the_image_lacks():
+    sys_ = ready()
+    template = json.loads(TEMPLATE_PATH.read_text("utf-8"))
+    assert E.reserved_ids(sys_, template) == {19000, 19001, 19002, 19003}
+    sys_.getpwnam = lambda name: None
+    sys_.getgrnam = lambda name: None
+    assert E.reserved_ids(sys_, {**template, "devices_group": 7}) == frozenset()
 
 
 def test_prepare_without_config_is_fine_and_run_requires_it():
@@ -503,6 +550,8 @@ def test_config_with_another_owner_or_mode_is_refused(node, fragment):
     (json.dumps({**CONFIG, "projects": ["demo"]}).encode(), "inválido ou repetido"),
     (json.dumps({**CONFIG, "projects": [{"id": "Demo"}]}).encode(), "inválido ou repetido"),
     (json.dumps({**CONFIG, "projects": [{"id": "../x"}]}).encode(), "inválido ou repetido"),
+    (json.dumps({**CONFIG, "projects": [{"id": "demo\n"}]}).encode(),
+     "inválido ou repetido"),
     (json.dumps({**CONFIG, "projects": [{"id": "a"}, {"id": "a"}]}).encode(),
      "inválido ou repetido"),
 ])
@@ -590,6 +639,15 @@ def test_run_stops_when_migrate_fails():
                                ("run", MIGRATE_ARGV, MANAGER)]
 
 
+def test_run_stops_when_reconcile_fails():
+    sys_ = ready(codes={("tsm-manager", "reconcile"): 3})
+    code, out = run(sys_)
+    assert code == 1 and "reconcile falhou (código 3); o Manager não sobe" in out
+    assert processes(sys_) == [("run", ["/usr/sbin/sshd", "-t"], None),
+                               ("run", MIGRATE_ARGV, MANAGER),
+                               ("run", RECONCILE_ARGV, MANAGER)]
+
+
 def test_run_supervises_sshd_and_manager_until_one_exits():
     sys_ = ready(events=[("exit", "sshd", 255)])
     code, out = run(sys_)
@@ -597,6 +655,7 @@ def test_run_supervises_sshd_and_manager_until_one_exits():
     assert processes(sys_) == [
         ("run", ["/usr/sbin/sshd", "-t"], None),
         ("run", MIGRATE_ARGV, MANAGER),
+        ("run", RECONCILE_ARGV, MANAGER),
         ("spawn", SSHD_ARGV, None),
         ("spawn", SERVE_ARGV, MANAGER),
         ("kill", "manager", signal.SIGTERM),

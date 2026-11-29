@@ -64,6 +64,21 @@ def ssh_account_for(device_id: str) -> str:
     return ACCOUNT_PREFIX + device_id.replace("-", "")[:12]
 
 
+def allocate_uid(tx: Tx, uid_range: tuple[int, int]) -> int:
+    """Menor UID da faixa ainda não atribuído a nenhum dispositivo do banco.
+
+    O registro de um dispositivo nunca é apagado (o expurgo remove só a conta), então um UID
+    atribuído nunca volta a ser usado por outro dispositivo.
+    """
+    lo, hi = uid_range
+    used = tx.used_uids(lo, hi)
+    for uid in range(lo, hi + 1):
+        if uid not in used:
+            return uid
+    raise IdentityError(P.INVALID_STATE, f"faixa de UID esgotada ({lo}-{hi}); amplie "
+                        "provisioner.uid_range")
+
+
 @contextlib.contextmanager
 def _audited(ctx: IdentityContext, event: str, actor: Actor | None = None,
              **fields: object) -> Iterator[None]:
@@ -154,6 +169,7 @@ class ApprovalTicket:
     ssh_account: str
     project_id: str
     public_key: str
+    ssh_uid: int
 
 
 def _device_for_decision(tx: Tx, actor: Actor, device_id: str) -> tuple[Device, Invite]:
@@ -189,13 +205,15 @@ def begin_approval(ctx: IdentityContext, actor: Actor, device_id: str, *,
         if owner is None or owner.status != "active":
             raise _invalid_state("usuário bloqueado")
         account = ssh_account_for(device.id)
+        uid = device.ssh_uid if device.ssh_uid is not None else allocate_uid(tx, ctx.uid_range)
         tx.update_device(device.id, expect_status="pending", status="provisioning",
-                         ssh_account=account, decided_by=actor.user_id, last_error=None)
+                         ssh_account=account, ssh_uid=uid, decided_by=actor.user_id,
+                         last_error=None)
         op_id = tx.insert_op(device.id, "create", now=ctx.now_ts())
         ctx.audit(tx, "approval_started", actor=actor, project=invite.project_id,
-                  device=device.id, account=account, op=op_id)
+                  device=device.id, account=account, uid=uid, op=op_id)
         return ApprovalTicket(op_id, device.id, account, invite.project_id,
-                              device.public_key)
+                              device.public_key, uid)
 
 
 def _provisioning_op(tx: Tx, device_id: str, op_id: object) -> tuple[Device, Invite]:

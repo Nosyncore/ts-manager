@@ -227,7 +227,7 @@ def test_first_start_prepares_the_state(servers, ssh_dir):
     assert dict(line.split(" ", 1) for line in stat) == STATE
     template = json.loads((SERVER_CONTEXT / "provision.json").read_text("utf-8"))
     assert json.loads(sh(name, "cat /etc/tsm/provision.json").stdout) == {
-        **template, "projects": ["demo"]}
+        **template, "projects": ["demo"], "uid_range": [20000, 29999]}
     assert sh(name, f"{VENV}/tsm-manager migrate --status --config {SERVER_CONFIG}",
               user="tsm-manager", check=False).returncode == 0
     port = docker("port", name, "22/tcp").stdout.strip().splitlines()[0].rsplit(":", 1)[1]

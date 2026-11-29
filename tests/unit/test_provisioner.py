@@ -10,7 +10,11 @@ import pytest
 from tests.conftest import FIXTURES
 from tsm_manager.layout import ProjectLayout
 from tsm_manager.provisioning.provisioner import (
+    AGENT_PATH,
     AccountPolicy,
+    AgentEntry,
+    AgentInfo,
+    AgentLink,
     Completed,
     DirInfo,
     Inspection,
@@ -26,15 +30,27 @@ KEY_A_LINE = " ".join(KEY_A.split()[:2])
 FP_A = KEYS["ed25519"][0]["fingerprint"]
 KEY_B = KEYS["ed25519"][1]["line"]
 ACCOUNT = "tsm-d-0123456789ab"
+OTHER = "tsm-d-ffffffffffff"
 HELPER = "/usr/local/libexec/tsm-provision"
+UID = 20001
 
 INSPECTION = {
-    "ok": True, "account": ACCOUNT, "exists": True, "expired": False,
+    "ok": True, "account": ACCOUNT, "exists": True, "uid": UID, "gid": UID, "expired": False,
     "groups": [ACCOUNT, "tsm-devices", "tsm-readers", "tsm-ws"], "key_fingerprint": FP_A,
-    "processes": 0, "home": {"owner": ACCOUNT, "group": ACCOUNT, "mode": "0o700"},
-    "gate": {"owner": ACCOUNT, "group": "tsm-manager", "mode": "0o750"},
-    "tree": {"owner": ACCOUNT, "group": "tsm-ws", "mode": "0o750"},
+    "processes": 0,
+    "home": {"owner": ACCOUNT, "group": ACCOUNT, "uid": UID, "gid": UID, "mode": "0o700"},
+    "gate": {"owner": ACCOUNT, "group": "tsm-manager", "uid": UID, "gid": 19000,
+             "mode": "0o750"},
+    "tree": {"owner": ACCOUNT, "group": "tsm-ws", "uid": UID, "gid": 19003, "mode": "0o750"},
+    "agent": {
+        "mutagen": {"kind": "dir", "uid": UID, "gid": UID, "mode": "0o700"},
+        "agents": {"kind": "dir", "uid": 0, "gid": 0, "mode": "0o755"},
+        "version": {"kind": "dir", "uid": 0, "gid": 0, "mode": "0o755"},
+        "link": {"kind": "link", "target": "/usr/local/lib/tsm/mutagen-agent"},
+    },
 }
+AGENT = AgentInfo(AgentEntry("dir", UID, UID, 0o700), AgentEntry("dir", 0, 0, 0o755),
+                  AgentEntry("dir", 0, 0, 0o755), AgentLink("link", AGENT_PATH))
 
 
 class FakeRunner:
@@ -61,8 +77,10 @@ def sudo(runner: FakeRunner, **kw) -> SudoProvisioner:
 
 
 @pytest.mark.parametrize(("call", "argv", "stdin"), [
-    (lambda p: p.create_device(ACCOUNT, "demo", KEY_A),
-     ["create-device", ACCOUNT, "demo"], (KEY_A_LINE + "\n").encode()),
+    (lambda p: p.create_device(ACCOUNT, "demo", UID, KEY_A),
+     ["create-device", ACCOUNT, "demo", "20001"], (KEY_A_LINE + "\n").encode()),
+    (lambda p: p.create_disabled_device(ACCOUNT, "demo", UID),
+     ["create-disabled-device", ACCOUNT, "demo", "20001"], b""),
     (lambda p: p.disable_device(ACCOUNT), ["disable-device", ACCOUNT], b""),
     (lambda p: p.enable_device(ACCOUNT, KEY_A), ["enable-device", ACCOUNT],
      (KEY_A_LINE + "\n").encode()),
@@ -82,10 +100,48 @@ def test_sudo_inspection_is_parsed():
     runner = FakeRunner(reply=INSPECTION)
     got = sudo(runner, timeout_s=5).inspect_device(ACCOUNT, "demo")
     assert got == Inspection(True, False, frozenset(INSPECTION["groups"]), FP_A, 0,
-                             DirInfo(ACCOUNT, ACCOUNT, 0o700),
-                             DirInfo(ACCOUNT, "tsm-manager", 0o750),
-                             DirInfo(ACCOUNT, "tsm-ws", 0o750))
+                             DirInfo(ACCOUNT, ACCOUNT, 0o700, UID),
+                             DirInfo(ACCOUNT, "tsm-manager", 0o750, UID),
+                             DirInfo(ACCOUNT, "tsm-ws", 0o750, UID), UID, UID, AGENT)
     assert runner.calls[0][3] == 5.0
+
+
+@pytest.mark.parametrize("reply, created", [
+    ({"ok": True, "created": True}, True), ({"ok": True, "created": False}, False),
+    ({"ok": True}, False),
+])
+def test_sudo_creation_reports_whether_the_account_is_new(reply, created):
+    provisioner = sudo(FakeRunner(reply=reply))
+    assert provisioner.create_device(ACCOUNT, "demo", UID, KEY_A) is created
+    assert provisioner.create_disabled_device(ACCOUNT, "demo", UID) is created
+
+
+def test_sudo_inspection_of_a_missing_account_is_parsed():
+    raw = {**INSPECTION, "exists": False, "uid": None, "gid": None, "groups": [],
+           "key_fingerprint": None, "home": None, "gate": None, "tree": None, "agent": None}
+    got = sudo(FakeRunner(reply=raw)).inspect_device(ACCOUNT, "demo")
+    assert (got.exists, got.uid, got.gid, got.agent, got.home) == (False, None, None, None,
+                                                                    None)
+
+
+def test_sudo_inspection_of_a_partial_agent_is_parsed():
+    agent = {"mutagen": {"kind": "link", "uid": UID, "gid": UID, "mode": "0o777"},
+             "agents": None, "version": None, "link": None}
+    got = parse_inspection({**INSPECTION, "agent": agent})
+    assert got.agent == AgentInfo(AgentEntry("link", UID, UID, 0o777), None, None, None)
+    agent = {**INSPECTION["agent"], "link": {"kind": "file", "target": None}}
+    assert parse_inspection({**INSPECTION, "agent": agent}).agent.link == AgentLink("file", None)
+
+
+@pytest.mark.parametrize("uid", [0, -1, "20001", True, None, 1.5])
+def test_sudo_refuses_an_invalid_uid_before_running(uid):
+    runner = FakeRunner()
+    for call in (lambda p: p.create_device(ACCOUNT, "demo", uid, KEY_A),
+                 lambda p: p.create_disabled_device(ACCOUNT, "demo", uid)):
+        with pytest.raises(ProvisionError) as info:
+            call(sudo(runner))
+        assert info.value.kind == "invalid"
+    assert runner.calls == []
 
 
 @pytest.mark.parametrize(("rc", "kind"), [(2, "invalid"), (3, "conflict"), (4, "system")])
@@ -119,6 +175,15 @@ def test_sudo_failures(runner, kind):
     {"processes": "0"}, {"key_fingerprint": 3}, {"gate": "x"},
     {"tree": {"owner": 1, "group": "g", "mode": "0o750"}}, {"home": {"owner": "a"}},
     {"tree": {"owner": "a", "group": "g", "mode": "rwx"}},
+    {"uid": "20001"}, {"gid": True},
+    {"home": {"owner": "a", "group": "g", "mode": "0o700", "gid": 1}},
+    {"home": {"owner": "a", "group": "g", "mode": "0o700", "uid": "1", "gid": 1}},
+    {"agent": "ok"}, {"agent": {"mutagen": None, "agents": None, "version": None}},
+    {"agent": {**INSPECTION["agent"], "mutagen": {"kind": 1, "uid": 1, "gid": 1,
+                                                   "mode": "0o700"}}},
+    {"agent": {**INSPECTION["agent"], "agents": "dir"}},
+    {"agent": {**INSPECTION["agent"], "link": {"kind": "link", "target": 3}}},
+    {"agent": {**INSPECTION["agent"], "link": "link"}},
 ])
 def test_inspection_with_unexpected_shape_is_refused(change):
     with pytest.raises(ProvisionError) as info:
@@ -133,7 +198,7 @@ def test_inspection_with_unexpected_shape_is_refused(change):
 def test_sudo_refuses_invalid_key_before_running():
     runner = FakeRunner()
     with pytest.raises(ProvisionError) as info:
-        sudo(runner).create_device(ACCOUNT, "demo", "restrict " + KEY_A_LINE)
+        sudo(runner).create_device(ACCOUNT, "demo", UID, "restrict " + KEY_A_LINE)
     assert info.value.kind == "invalid"
     assert runner.calls == []
 
@@ -156,24 +221,60 @@ def local(tmp_path) -> LocalProvisioner:
 
 
 def test_local_create_and_inspect(local, tmp_path):
-    local.create_device(ACCOUNT, "demo", KEY_A)
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
     layout = ProjectLayout(tmp_path, "demo")
     assert layout.sync_root(ACCOUNT).is_dir()
     assert layout.sync_root(ACCOUNT) == layout.account_gate(ACCOUNT) / "tree"
     got = local.inspect_device(ACCOUNT, "demo")
     assert got == Inspection(
         True, False, frozenset({ACCOUNT, "tsm-devices", "tsm-readers", "tsm-ws"}), FP_A, 0,
-        DirInfo(ACCOUNT, ACCOUNT, 0o700), DirInfo(ACCOUNT, "tsm-manager", 0o750),
-        DirInfo(ACCOUNT, "tsm-ws", 0o750))
+        DirInfo(ACCOUNT, ACCOUNT, 0o700, UID), DirInfo(ACCOUNT, "tsm-manager", 0o750, UID),
+        DirInfo(ACCOUNT, "tsm-ws", 0o750, UID), UID, UID, AGENT)
     assert (tmp_path / "manager" / "local-accounts" / f"{ACCOUNT}.json").is_file()
-    local.create_device(ACCOUNT, "demo", KEY_A)
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
     with pytest.raises(ProvisionError) as info:
-        local.create_device(ACCOUNT, "demo", KEY_B)
+        local.create_device(ACCOUNT, "demo", UID, KEY_B)
     assert info.value.kind == "conflict"
 
 
+def test_local_create_disabled(local):
+    assert local.create_disabled_device(ACCOUNT, "demo", UID) is True
+    assert local.create_disabled_device(ACCOUNT, "demo", UID) is False
+    got = local.inspect_device(ACCOUNT, "demo")
+    assert (got.exists, got.expired, got.key_fingerprint, got.uid) == (True, True, None, UID)
+    assert got.gate is not None and got.tree is not None
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)  # aprovação depois: chave e reativação
+    got = local.inspect_device(ACCOUNT, "demo")
+    assert (got.expired, got.key_fingerprint) == (False, FP_A)
+    local.create_disabled_device(ACCOUNT, "demo", UID)
+    assert local.inspect_device(ACCOUNT, "demo").key_fingerprint is None
+
+
+def test_local_refuses_divergent_uids(local):
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
+    with pytest.raises(ProvisionError, match="conta existente com outro UID"):
+        local.create_device(ACCOUNT, "demo", UID + 1, KEY_A)
+    with pytest.raises(ProvisionError, match=f"UID 20001 pertence a outra conta \\({ACCOUNT}"):
+        local.create_disabled_device(OTHER, "demo", UID)
+    with pytest.raises(ProvisionError) as info:
+        local.create_device(ACCOUNT, "demo", 0, KEY_A)
+    assert info.value.kind == "invalid"
+    assert local.inspect_device(OTHER, "demo").exists is False
+
+
+def test_local_account_without_uid_is_adopted(local, tmp_path):
+    """Estado gravado antes do UID fixo: a primeira criação com UID o registra."""
+    state = tmp_path / "manager" / "local-accounts"
+    state.mkdir(parents=True)
+    (state / f"{ACCOUNT}.json").write_text(json.dumps(
+        {"project": "demo", "key": None, "expired": True}), encoding="utf-8")
+    assert local.inspect_device(ACCOUNT, "demo").uid is None
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
+    assert local.inspect_device(ACCOUNT, "demo").uid == UID
+
+
 def test_local_disable_enable_delete(local, tmp_path):
-    local.create_device(ACCOUNT, "demo", KEY_A)
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
     local.disable_device(ACCOUNT)
     got = local.inspect_device(ACCOUNT, "demo")
     assert (got.exists, got.expired, got.key_fingerprint) == (True, True, None)
@@ -195,7 +296,7 @@ def test_local_uses_the_policy_groups(tmp_path):
     ProjectLayout(tmp_path, "demo").workspaces.mkdir(parents=True)
     policy = AccountPolicy("dev", "ler", "ws", "mgr")
     local = LocalProvisioner(tmp_path, policy, state_dir=tmp_path / "estado")
-    local.create_device(ACCOUNT, "demo", KEY_A)
+    local.create_device(ACCOUNT, "demo", UID, KEY_A)
     got = local.inspect_device(ACCOUNT, "demo")
     assert got.groups == frozenset({ACCOUNT, "dev", "ler", "ws"})
     assert (got.gate.group, got.tree.group) == ("mgr", "ws")
@@ -207,11 +308,11 @@ def test_local_uses_the_policy_groups(tmp_path):
 ])
 def test_local_validates_names(local, account, project):
     with pytest.raises(ProvisionError) as info:
-        local.create_device(account, project, KEY_A)
+        local.create_device(account, project, UID, KEY_A)
     assert info.value.kind == "invalid"
 
 
 def test_local_requires_an_initialized_project(local):
     with pytest.raises(ProvisionError) as info:
-        local.create_device(ACCOUNT, "outro", KEY_A)
+        local.create_device(ACCOUNT, "outro", UID, KEY_A)
     assert info.value.kind == "system"

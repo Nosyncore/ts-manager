@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from tsm_common import protocol as P
+from tsm_manager.config import DEFAULT_UID_RANGE
 from tsm_manager.db.connection import ts, utcnow
 from tsm_manager.db.repository import Repository, Tx
 
@@ -109,6 +110,7 @@ class IdentityContext:
     settings: AuthSettings = field(default_factory=AuthSettings)
     clock: Clock = utcnow
     random: RandomSource = secrets.token_bytes
+    uid_range: tuple[int, int] = DEFAULT_UID_RANGE
 
     def now(self) -> datetime:
         moment = self.clock()

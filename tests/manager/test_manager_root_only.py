@@ -162,7 +162,7 @@ def test_manager_writes_only_under_root(mgr: Mgr, tmp_path: Path):
     db.close()
     before = _outside_state(tmp_path, mgr.root, client)
 
-    assert "aplicada: 0002" in mgr.run("migrate")
+    assert "aplicada: 0003" in mgr.run("migrate")
     mgr.run("init-project", "--project", "demo", "--from", str(tmp_path / "src"))
 
     mgr.start()
@@ -189,7 +189,7 @@ def test_manager_writes_only_under_root(mgr: Mgr, tmp_path: Path):
     assert mgr.wait_exit() == 70
     assert "concluída (r4)" in mgr.run("recover")
     assert "verify: ok" in mgr.run("verify")
-    assert "versão 2 de 2" in mgr.run("migrate", "--status")
+    assert "versão 3 de 3" in mgr.run("migrate", "--status")
 
     after = _outside_state(tmp_path, mgr.root, client)
     assert after[0] == before[0], "arquivos fora de <root> mudaram"

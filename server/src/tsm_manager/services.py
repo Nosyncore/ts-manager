@@ -68,7 +68,7 @@ def build_identity(cfg: ManagerConfig, db: Database, *,
                                      timeout_s=cfg.auth.sshsig_timeout_s)
     ctx = IdentityContext(repo=Repository(db), server_id=server_id(db), verifier=verifier,
                           projects=frozenset(cfg.projects), settings=cfg.auth.settings(),
-                          clock=clock, random=random)
+                          clock=clock, random=random, uid_range=cfg.provisioner.uid_range)
     policy = account_policy(cfg)
     provisioner = provisioner or build_provisioner(cfg, policy)
     transport = "ssh" if cfg.provisioner.mode == "sudo" else "local"

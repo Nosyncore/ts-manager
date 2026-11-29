@@ -38,7 +38,7 @@ def full() -> dict:
         ssh={"host": "ts.example.net", "port": 2222, "host_key_files": [HOST_KEY],
              "devices_group": "tsm-dev"},
         provisioner={"mode": "sudo", "helper": HELPER, "sudo": HELPER, "timeout_s": 30,
-                     "manager_group": "tsm-mgr"},
+                     "manager_group": "tsm-mgr", "uid_range": [1000, 60000]},
         auth={"challenge_ttl_s": 30, "session_ttl_s": 600, "invite_ttl_s": 3600,
               "invite_ttl_max_s": 7200, "pending_ttl_s": 7200, "ssh_keygen": HELPER,
               "sshsig_timeout_s": 2.5},
@@ -60,6 +60,7 @@ def test_minimal_local_config_has_defaults(tmp_path):
     assert cfg.shared_group == "tsm-readers" and cfg.workspace_group == "tsm-ws"
     assert cfg.provisioner == ProvisionerConfig("local")
     assert cfg.provisioner.manager_group == "tsm-manager"
+    assert cfg.provisioner.uid_range == (20000, 29999)
     assert cfg.ssh is None
     assert cfg.auth == AuthConfig()
     assert cfg.auth.ssh_keygen == default_executable()
@@ -71,7 +72,8 @@ def test_minimal_local_config_has_defaults(tmp_path):
 def test_full_config(tmp_path):
     cfg = load(tmp_path, full())
     assert cfg.ssh == SshConfig("ts.example.net", 2222, (Path(HOST_KEY),), "tsm-dev")
-    assert cfg.provisioner == ProvisionerConfig("sudo", HELPER, HELPER, 30, "tsm-mgr")
+    assert cfg.provisioner == ProvisionerConfig("sudo", HELPER, HELPER, 30, "tsm-mgr",
+                                                (1000, 60000))
     assert cfg.auth == AuthConfig(30, 600, 3600, 7200, 7200, HELPER, 2.5)
     settings = cfg.auth.settings()
     assert (settings.challenge_ttl_s, settings.session_ttl_s, settings.invite_ttl_s,
@@ -158,6 +160,14 @@ _DELETE = object()
     (_set("provisioner.timeout_s", 0), "timeout_s"),
     (_set("provisioner.timeout_s", True), "timeout_s"),
     (_set("provisioner.manager_group", "x y"), "manager_group"),
+    (_set("provisioner.uid_range", 20000), "uid_range"),
+    (_set("provisioner.uid_range", [20000]), "uid_range"),
+    (_set("provisioner.uid_range", [20000, 29999, 1]), "uid_range"),
+    (_set("provisioner.uid_range", [20000, "29999"]), "uid_range"),
+    (_set("provisioner.uid_range", [True, 29999]), "uid_range"),
+    (_set("provisioner.uid_range", [999, 29999]), "uid_range"),
+    (_set("provisioner.uid_range", [20000, 60001]), "uid_range"),
+    (_set("provisioner.uid_range", [29999, 20000]), "uid_range"),
     (_set("ssh", "host"), "ssh"),
     (_set("ssh.host", "a b"), "host"),
     (_set("ssh.host", "-x"), "host"),
@@ -220,3 +230,8 @@ def test_version_2_with_v1_fields_mentions_identity(tmp_path):
     data = base(identities=[{"name": "a", "role": "admin", "token_sha256": "0" * 64}])
     with pytest.raises(ManagerConfigError, match="identities"):
         load(tmp_path, data)
+
+
+def test_uid_range_single_uid_accepted(tmp_path):
+    data = base(provisioner={"mode": "local", "uid_range": [25000, 25000]})
+    assert load(tmp_path, data).provisioner.uid_range == (25000, 25000)

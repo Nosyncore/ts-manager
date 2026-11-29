@@ -52,6 +52,7 @@ class Device:
     decided_by: str | None = None
     last_error: str | None = None
     last_seen_at: str | None = None
+    ssh_uid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -113,8 +114,8 @@ class ProvisioningOp:
 
 
 
-_DEVICE_UPDATABLE = {"status", "ssh_account", "decided_at", "decided_by", "last_error",
-                     "last_seen_at"}
+_DEVICE_UPDATABLE = {"status", "ssh_account", "ssh_uid", "decided_at", "decided_by",
+                     "last_error", "last_seen_at"}
 _USER_UPDATABLE = {"role", "status", "display_name"}
 
 
@@ -232,6 +233,11 @@ class Tx:
             return self.conn.execute(sql, params).rowcount == 1
         except sqlite3.IntegrityError as exc:
             raise RepositoryConflict(f"devices: {exc}") from exc
+
+    def used_uids(self, lo: int, hi: int) -> set[int]:
+        """UIDs de conta já atribuídos na faixa, em qualquer estado (inclusive expurgados)."""
+        return {int(r[0]) for r in self.conn.execute(
+            "SELECT ssh_uid FROM devices WHERE ssh_uid BETWEEN ? AND ?", (lo, hi))}
 
     # ------------------------------------------------------------ convites
 

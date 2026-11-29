@@ -4,10 +4,12 @@
   argumentos, chave pela entrada padrão e ambiente mínimo; interpreta a linha JSON e o
   código de saída (0 ok, 2 inválido, 3 conflito, 4 falha do sistema).
 - ``LocalProvisioner``: desenvolvimento no Windows e testes locais. Não cria conta: cria
-  só o portão e o ``tree/`` sob ``<root>`` e guarda o estado da "conta" em
-  ``<root>/manager/local-accounts/``, para que a conferência funcione de verdade.
+  só o portão e o ``tree/`` sob ``<root>`` e guarda o estado da "conta" (UID, chave,
+  expiração) em ``<root>/manager/local-accounts/``, para que a conferência funcione de
+  verdade. Sem contas do sistema, os donos dos diretórios não são conferidos.
 
-O serviço (``provisioning.service``) chama sempre o verbo e depois ``inspect_device``.
+Cada conta tem o UID fixo que o Manager alocou (grupo próprio com GID = UID). O serviço
+(``provisioning.service``) chama sempre o verbo e depois ``inspect_device``.
 """
 
 from __future__ import annotations
@@ -32,6 +34,11 @@ DEFAULT_TIMEOUT_S = 60.0
 HOME_MODE = 0o700
 GATE_MODE = 0o750
 TREE_MODE = 0o750
+# Agente Mutagen da imagem e o layout que o helper cria em cada home (iguais aos do helper).
+AGENT_VERSION = "0.18.1"
+AGENT_PATH = "/usr/local/lib/tsm/mutagen-agent"
+MUTAGEN_DIR_MODE = 0o700
+AGENTS_DIR_MODE = 0o755
 MAX_DETAIL_CHARS = 200
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
 _ACCOUNT_RE = re.compile(r"^tsm-d-[0-9a-f]{12}$")
@@ -65,6 +72,31 @@ class DirInfo:
     owner: str
     group: str
     mode: int
+    uid: int | None = None      # dono numérico (None: provisionador sem contas do sistema)
+
+
+@dataclass(frozen=True)
+class AgentEntry:
+    """Componente de ``~/.mutagen/agents/<versão>`` visto sem seguir links."""
+
+    kind: str                   # dir | file | link | other
+    uid: int
+    gid: int
+    mode: int
+
+
+@dataclass(frozen=True)
+class AgentLink:
+    kind: str
+    target: str | None
+
+
+@dataclass(frozen=True)
+class AgentInfo:
+    mutagen: AgentEntry | None
+    agents: AgentEntry | None
+    version: AgentEntry | None
+    link: AgentLink | None
 
 
 @dataclass(frozen=True)
@@ -77,10 +109,15 @@ class Inspection:
     home: DirInfo | None
     gate: DirInfo | None
     tree: DirInfo | None
+    uid: int | None = None
+    gid: int | None = None
+    agent: AgentInfo | None = None
 
 
 class Provisioner(Protocol):
-    def create_device(self, account: str, project: str, public_key: str) -> None: ...
+    # os dois verbos de criação devolvem se a conta foi criada agora (False: já existia)
+    def create_device(self, account: str, project: str, uid: int, public_key: str) -> bool: ...
+    def create_disabled_device(self, account: str, project: str, uid: int) -> bool: ...
     def disable_device(self, account: str) -> None: ...
     def enable_device(self, account: str, public_key: str) -> None: ...
     def delete_device(self, account: str, project: str) -> None: ...
@@ -92,6 +129,12 @@ def _key_line(public_key: str) -> str:
         return parse_public_key(public_key).openssh
     except PublicKeyError as exc:
         raise ProvisionError("invalid", f"chave recusada: {exc}") from exc
+
+
+def _check_uid(uid: object) -> int:
+    if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
+        raise ProvisionError("invalid", "UID inválido")
+    return uid
 
 
 def _detail(value: object) -> str:
@@ -118,6 +161,16 @@ def run_process(argv: Sequence[str], stdin: bytes, env: Mapping[str, str],
     return Completed(proc.returncode, proc.stdout)
 
 
+def _int(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError("inteiro")
+    return value
+
+
+def _optional_int(value: object) -> int | None:
+    return None if value is None else _int(value)
+
+
 def _dir_info(raw: object) -> DirInfo | None:
     if raw is None:
         return None
@@ -126,7 +179,32 @@ def _dir_info(raw: object) -> DirInfo | None:
     owner, group, mode = raw["owner"], raw["group"], raw["mode"]
     if not (isinstance(owner, str) and isinstance(group, str) and isinstance(mode, str)):
         raise ValueError("diretório")
-    return DirInfo(owner, group, int(mode, 8))
+    _int(raw["gid"])
+    return DirInfo(owner, group, int(mode, 8), _int(raw["uid"]))
+
+
+def _agent_entry(raw: object) -> AgentEntry | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw["kind"], str) \
+            or not isinstance(raw["mode"], str):
+        raise ValueError("agente")
+    return AgentEntry(raw["kind"], _int(raw["uid"]), _int(raw["gid"]), int(raw["mode"], 8))
+
+
+def _agent(raw: object) -> AgentInfo | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("agente")
+    link = raw["link"]
+    if link is not None:
+        if not isinstance(link, dict) or not isinstance(link["kind"], str) or not (
+                link["target"] is None or isinstance(link["target"], str)):
+            raise ValueError("agente")
+        link = AgentLink(link["kind"], link["target"])
+    return AgentInfo(_agent_entry(raw["mutagen"]), _agent_entry(raw["agents"]),
+                     _agent_entry(raw["version"]), link)
 
 
 def parse_inspection(raw: dict[str, Any]) -> Inspection:
@@ -142,7 +220,8 @@ def parse_inspection(raw: dict[str, Any]) -> Inspection:
             raise ValueError("tipos")
         return Inspection(raw["exists"], raw["expired"], frozenset(groups), fingerprint,
                           raw["processes"], _dir_info(raw["home"]), _dir_info(raw["gate"]),
-                          _dir_info(raw["tree"]))
+                          _dir_info(raw["tree"]), _optional_int(raw["uid"]),
+                          _optional_int(raw["gid"]), _agent(raw["agent"]))
     except (KeyError, TypeError, ValueError) as exc:
         raise ProvisionError("system", "inspeção do helper em formato inesperado") from exc
 
@@ -184,8 +263,14 @@ class SudoProvisioner:
         raise ProvisionError("system", f"{verb}: resposta inesperada (código "
                              f"{done.returncode})")
 
-    def create_device(self, account: str, project: str, public_key: str) -> None:
-        self._call("create-device", account, project, key=public_key)
+    def create_device(self, account: str, project: str, uid: int, public_key: str) -> bool:
+        reply = self._call("create-device", account, project, str(_check_uid(uid)),
+                           key=public_key)
+        return reply.get("created") is True
+
+    def create_disabled_device(self, account: str, project: str, uid: int) -> bool:
+        reply = self._call("create-disabled-device", account, project, str(_check_uid(uid)))
+        return reply.get("created") is True
 
     def disable_device(self, account: str) -> None:
         self._call("disable-device", account)
@@ -201,6 +286,13 @@ class SudoProvisioner:
 
 
 # ---------------------------------------------------------------- local
+
+# Layout do agente como o helper o cria, para a conferência funcionar sem home real.
+def _local_agent(uid: int) -> AgentInfo:
+    return AgentInfo(AgentEntry("dir", uid, uid, MUTAGEN_DIR_MODE),
+                     AgentEntry("dir", 0, 0, AGENTS_DIR_MODE),
+                     AgentEntry("dir", 0, 0, AGENTS_DIR_MODE),
+                     AgentLink("link", AGENT_PATH))
 
 
 class LocalProvisioner:
@@ -240,19 +332,40 @@ class LocalProvisioner:
             raise ProvisionError("system", f"workspaces ausente no projeto {project}")
         return layout
 
-    def create_device(self, account: str, project: str, public_key: str) -> None:
+    def _check_uid(self, account: str, uid: int, state: dict[str, Any] | None) -> None:
+        """As recusas de identidade do helper que existem sem contas do sistema."""
+        _check_uid(uid)
+        if state is not None and state.get("uid") not in (None, uid):
+            raise ProvisionError("conflict", f"conta existente com outro UID ({state['uid']}, "
+                                 f"esperado {uid})")
+        if self.state_dir.is_dir():
+            for path in sorted(self.state_dir.glob("tsm-d-*.json")):
+                if path.stem != account and json.loads(path.read_text("utf-8")).get(
+                        "uid") == uid:
+                    raise ProvisionError("conflict", f"UID {uid} pertence a outra conta "
+                                         f"({path.stem})")
+
+    def _create(self, account: str, project: str, uid: int, line: str | None) -> bool:
         self._check(account, project)
-        line = _key_line(public_key)
         layout = self._layout(project)
         state = self._load(account)
-        if state is not None and state["key"] not in (None, line):
+        self._check_uid(account, uid, state)
+        if line is not None and state is not None and state["key"] not in (None, line):
             raise ProvisionError("conflict", "conta existente com outra chave")
         for path, mode in ((layout.account_gate(account), GATE_MODE),
                            (layout.sync_root(account), TREE_MODE)):
             path.mkdir(exist_ok=True)
             with contextlib.suppress(OSError):
                 path.chmod(mode)
-        self._save(account, {"project": project, "key": line, "expired": False})
+        self._save(account, {"project": project, "uid": uid, "key": line,
+                             "expired": line is None})
+        return state is None
+
+    def create_device(self, account: str, project: str, uid: int, public_key: str) -> bool:
+        return self._create(account, project, uid, _key_line(public_key))
+
+    def create_disabled_device(self, account: str, project: str, uid: int) -> bool:
+        return self._create(account, project, uid, None)
 
     def disable_device(self, account: str) -> None:
         self._check(account)
@@ -281,9 +394,10 @@ class LocalProvisioner:
         layout = self._layout(project)
         state = self._load(account)
         p = self.policy
+        uid = state.get("uid") if state else None
 
         def info(path: Path, group: str, mode: int) -> DirInfo | None:
-            return DirInfo(account, group, mode) if path.is_dir() else None
+            return DirInfo(account, group, mode, uid) if path.is_dir() else None
 
         key = state["key"] if state else None
         return Inspection(
@@ -292,7 +406,10 @@ class LocalProvisioner:
             groups=(p.device_groups | {account}) if state else frozenset(),
             key_fingerprint=parse_public_key(key).fingerprint if key else None,
             processes=0,
-            home=DirInfo(account, account, HOME_MODE) if state else None,
+            home=DirInfo(account, account, HOME_MODE, uid) if state else None,
             gate=info(layout.account_gate(account), p.manager_group, GATE_MODE),
             tree=info(layout.sync_root(account), p.workspace_group, TREE_MODE),
+            uid=uid,
+            gid=uid,
+            agent=_local_agent(uid) if uid is not None else None,
         )

@@ -1,15 +1,15 @@
 """CLI ``tsm-manager`` (no servidor).
 
-Comandos: ``migrate``, ``init-project``, ``serve``, ``recover``, ``verify`` e os de
-identidade (``bootstrap-admin``, ``invites``, ``requests``, ``users``, ``devices``; ver
+Comandos: ``migrate``, ``init-project``, ``serve``, ``recover``, ``reconcile``, ``verify`` e
+os de identidade (``bootstrap-admin``, ``invites``, ``requests``, ``users``, ``devices``; ver
 ``cli_identity``).
 
-``serve``, ``init-project``, ``recover``, ``verify`` e os comandos de identidade recusam
+``serve``, ``init-project``, ``recover``, ``reconcile``, ``verify`` e os de identidade recusam
 banco ausente ou desatualizado: o banco é criado e atualizado só pelo ``migrate``.
 
 Códigos de saída: 0 sucesso; 1 falha ou recusa; 2 config/uso inválido; 3 concluído com
-pendências (``verify`` com problemas, operação de provisionamento pendente, ``migrate
---status`` com banco ausente ou migrations pendentes).
+pendências (``verify`` com problemas, ``reconcile`` com dispositivo recusado, operação de
+provisionamento pendente, ``migrate --status`` com banco ausente ou migrations pendentes).
 """
 
 from __future__ import annotations
@@ -62,6 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--port", type=int, default=8740)
     rc = sub.add_parser("recover", help="conclui operações do diário e de provisionamento")
     _with_config(rc)
+    rn = sub.add_parser("reconcile", help="recria ou confere as contas SSH a partir do banco")
+    _with_config(rn)
     vf = sub.add_parser("verify", help="confere shared, revision.json, vínculos, diário e "
                                        "contas")
     _with_config(vf)
@@ -107,6 +109,8 @@ def run(argv: Sequence[str], out: TextIO | None = None, err: TextIO | None = Non
                 return _init_project(manager, args, out, err)
             case "recover":
                 return _recover(manager, out)
+            case "reconcile":
+                return _reconcile(manager, out)
             case "verify":
                 return _verify(manager, out)
             case "serve":
@@ -152,6 +156,15 @@ def _recover(manager, out: TextIO) -> int:
             code = EXIT_PROBLEMS
     out.write("recover: ok\n" if code == EXIT_OK else "recover: operações ainda pendentes\n")
     return code
+
+
+def _reconcile(manager, out: TextIO) -> int:
+    from tsm_manager.provisioning.reconcile import reconcile_accounts
+
+    report = reconcile_accounts(manager.identity.provisioning)
+    for line in report.lines():
+        out.write(line + "\n")
+    return EXIT_PROBLEMS if report.refused else EXIT_OK
 
 
 def _verify(manager, out: TextIO) -> int:

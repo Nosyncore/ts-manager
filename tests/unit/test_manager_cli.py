@@ -36,12 +36,12 @@ def db_path(cfg):
 def test_migrate_creates_and_is_idempotent(cfg):
     code, out, _ = tsm_manager("migrate", "--config", str(cfg))
     assert code == EXIT_OK
-    assert "aplicada: 0001" in out and "aplicada: 0002" in out and "server_id" in out
+    assert "aplicada: 0001" in out and "aplicada: 0003" in out and "server_id" in out
     assert db_path(cfg).is_file()
     code, out, _ = tsm_manager("migrate", "--config", str(cfg))
     assert code == EXIT_OK and "aplicada" not in out
     code, out, _ = tsm_manager("migrate", "--status", "--config", str(cfg))
-    assert code == EXIT_OK and "versão 2 de 2" in out
+    assert code == EXIT_OK and "versão 3 de 3" in out
     assert not (db_path(cfg).parent / "backups").exists()  # banco novo: nada a copiar
 
 
@@ -52,7 +52,7 @@ def test_status_without_database_does_not_create_it(cfg):
 
 
 @pytest.mark.parametrize("command", [
-    ["serve"], ["recover"], ["verify"], ["init-project", "--project", "demo", "--from", "."],
+    ["serve"], ["recover"], ["reconcile"], ["verify"], ["init-project", "--project", "demo", "--from", "."],
 ])
 def test_commands_refuse_missing_database(cfg, command):
     code, _, err = tsm_manager(command[0], "--config", str(cfg), *command[1:])
@@ -65,11 +65,11 @@ def test_outdated_database_is_refused_then_upgraded_with_backup(cfg):
     upgrade(db, migrations=packaged_migrations()[:1])
     db.close()
     code, _, err = tsm_manager("serve", "--config", str(cfg))
-    assert code == EXIT_FAIL and "versão 1, esperada 2" in err
+    assert code == EXIT_FAIL and "versão 1, esperada 3" in err
     code, out, _ = tsm_manager("migrate", "--status", "--config", str(cfg))
     assert code == EXIT_PROBLEMS and "pendente: 0002_state" in out
     code, out, _ = tsm_manager("migrate", "--config", str(cfg))
-    assert code == EXIT_OK and "aplicada: 0002" in out and "aplicada: 0001" not in out
+    assert code == EXIT_OK and "aplicada: 0003" in out and "aplicada: 0001" not in out
     backups = list((db_path(cfg).parent / "backups").glob("manager-v0001-*.db"))
     assert len(backups) == 1
 
@@ -78,7 +78,7 @@ def test_migrate_reports_incompatible_database(cfg):
     assert tsm_manager("migrate", "--config", str(cfg))[0] == EXIT_OK
     db = Database(db_path(cfg))
     with db.transaction() as conn:
-        conn.execute("INSERT INTO schema_migrations VALUES (3, 'futura', 'x', 'agora')")
+        conn.execute("INSERT INTO schema_migrations VALUES (4, 'futura', 'x', 'agora')")
     db.close()
     for args in (["migrate"], ["migrate", "--status"], ["verify"]):
         code, _, err = tsm_manager(*args, "--config", str(cfg))

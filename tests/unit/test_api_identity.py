@@ -38,10 +38,10 @@ class FlakyProvisioner(LocalProvisioner):
         super().__init__(root)
         self.fail: set[str] = set()
 
-    def create_device(self, account, project, public_key):
+    def create_device(self, account, project, uid, public_key):
         if "create" in self.fail:
             raise ProvisionError("system", "useradd falhou")
-        super().create_device(account, project, public_key)
+        super().create_device(account, project, uid, public_key)
 
     def disable_device(self, account):
         if "disable" in self.fail:

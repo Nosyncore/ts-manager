@@ -14,7 +14,8 @@ Formato ``version: 2`` (JSON)::
       "provisioner": {"mode": "sudo",                    # local | sudo
                       "helper": "/usr/local/libexec/tsm-provision",
                       "sudo": "/usr/bin/sudo", "timeout_s": 60,
-                      "manager_group": "tsm-manager"},
+                      "manager_group": "tsm-manager",
+                      "uid_range": [20000, 29999]},          # UIDs das contas de dispositivo
       "auth": {"challenge_ttl_s": 60, "session_ttl_s": 1800, "invite_ttl_s": 86400,
                "invite_ttl_max_s": 604800, "pending_ttl_s": 604800,
                "ssh_keygen": "/usr/bin/ssh-keygen", "sshsig_timeout_s": 5},
@@ -57,6 +58,9 @@ V1_MIGRATION = (
 _GROUP_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 DAY = 86_400
+# UIDs das contas de dispositivo: dentro da faixa de usuários comuns do login.defs do Ubuntu.
+UID_LIMITS = (1000, 60000)
+DEFAULT_UID_RANGE = (20000, 29999)
 
 if TYPE_CHECKING:
     from tsm_manager.identity.base import AuthSettings
@@ -117,6 +121,7 @@ class ProvisionerConfig:
     sudo: str = "/usr/bin/sudo"
     timeout_s: float = 60.0
     manager_group: str = "tsm-manager"
+    uid_range: tuple[int, int] = DEFAULT_UID_RANGE
 
 
 @dataclass(frozen=True)
@@ -282,7 +287,8 @@ def _ssh(raw: Any) -> SshConfig:
 
 def _provisioner(raw: Any) -> ProvisionerConfig:
     where = "config.provisioner"
-    obj = _obj(raw, where, {"mode", "helper", "sudo", "timeout_s", "manager_group"}, {"mode"})
+    obj = _obj(raw, where, {"mode", "helper", "sudo", "timeout_s", "manager_group", "uid_range"},
+               {"mode"})
     mode = obj["mode"]
     if mode not in PROVISIONER_MODES:
         raise ManagerConfigError(f"{where}.mode: use {' ou '.join(PROVISIONER_MODES)}")
@@ -292,7 +298,28 @@ def _provisioner(raw: Any) -> ProvisionerConfig:
     sudo = _absolute(obj, "sudo", where) if "sudo" in obj else ProvisionerConfig.sudo
     return ProvisionerConfig(mode, helper, sudo,
                              _number(obj, "timeout_s", where, 60.0, 1, 600),
-                             _group(obj, "manager_group", where, "tsm-manager"))
+                             _group(obj, "manager_group", where, "tsm-manager"),
+                             _uid_range(obj, where))
+
+
+def uid_range_problem(value: object) -> str | None:
+    """Motivo da recusa de uma faixa ``[lo, hi]`` de UIDs, ou ``None`` se válida."""
+    lo_limit, hi_limit = UID_LIMITS
+    if not (isinstance(value, list | tuple) and len(value) == 2 and all(
+            isinstance(v, int) and not isinstance(v, bool) for v in value)):
+        return "esperado [início, fim] com dois inteiros"
+    lo, hi = value
+    if not lo_limit <= lo <= hi <= hi_limit:
+        return f"esperado {lo_limit} <= início <= fim <= {hi_limit}"
+    return None
+
+
+def _uid_range(obj: Mapping[str, Any], where: str) -> tuple[int, int]:
+    value = obj.get("uid_range", list(DEFAULT_UID_RANGE))
+    problem = uid_range_problem(value)
+    if problem:
+        raise ManagerConfigError(f"{where}.uid_range: {problem}")
+    return int(value[0]), int(value[1])
 
 
 def _auth(raw: Any) -> AuthConfig:

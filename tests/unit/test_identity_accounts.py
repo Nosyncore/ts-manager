@@ -237,6 +237,72 @@ def test_approval_requires_admin(ctx):
                    fingerprint=reg.fingerprint) == P.NOT_FOUND
 
 
+def test_approval_allocates_the_lowest_free_uid(ctx, database):
+    with_admin(ctx)
+    ctx.uid_range = (20000, 20003)
+    seed_user(ctx, "old", did="dev-old", ssh_uid=20000)   # já atribuídos, em qualquer estado
+    seed_user(ctx, "gone", did="dev-gone", device_status="revoked", ssh_uid=20002)
+    seed_user(ctx, "far", did="dev-far", ssh_uid=31000)   # fora da faixa: não conta
+    first = enroll(ctx, code_for(ctx), 1)
+    second = enroll(ctx, code_for(ctx), 2)
+    ticket = accounts.begin_approval(ctx, ADMIN, first.device_id,
+                                     fingerprint=first.fingerprint)
+    assert ticket.ssh_uid == device(ctx, first.device_id).ssh_uid == 20001
+    assert accounts.begin_approval(ctx, ADMIN, second.device_id,
+                                   fingerprint=second.fingerprint).ssh_uid == 20003
+    started = [e for e in audit_events(database) if e["event"] == "approval_started"]
+    assert [e["uid"] for e in started] == [20001, 20003]
+
+
+def test_approval_refused_when_the_uid_range_is_exhausted(ctx):
+    with_admin(ctx)
+    ctx.uid_range = (20000, 20000)
+    seed_user(ctx, "old", did="dev-old", ssh_uid=20000)
+    reg = enroll(ctx, code_for(ctx), 1)
+    with pytest.raises(IdentityError, match="faixa de UID esgotada") as err:
+        accounts.begin_approval(ctx, ADMIN, reg.device_id, fingerprint=reg.fingerprint)
+    assert err.value.code == P.INVALID_STATE
+    d = device(ctx, reg.device_id)
+    assert (d.status, d.ssh_account, d.ssh_uid) == ("pending", None, None)
+
+
+def test_new_approval_after_a_failure_keeps_the_uid(ctx):
+    with_admin(ctx)
+    reg = enroll(ctx, code_for(ctx), 1)
+    ticket = accounts.begin_approval(ctx, ADMIN, reg.device_id, fingerprint=reg.fingerprint)
+    accounts.fail_approval(ctx, reg.device_id, ticket.op_id, "helper falhou")
+    other = enroll(ctx, code_for(ctx), 2)
+    approve(ctx, ADMIN, other.device_id)  # pega o próximo UID, não o do que falhou
+    again = accounts.begin_approval(ctx, ADMIN, reg.device_id, fingerprint=reg.fingerprint)
+    assert again.ssh_uid == ticket.ssh_uid == 20000
+    assert device(ctx, other.device_id).ssh_uid == 20001
+
+
+def test_concurrent_approvals_get_distinct_uids(ctx):
+    import threading
+
+    with_admin(ctx)
+    regs = [enroll(ctx, code_for(ctx), n) for n in range(1, 7)]
+    barrier = threading.Barrier(len(regs))
+    tickets, errors = [], []
+
+    def work(reg):
+        barrier.wait()
+        try:
+            tickets.append(accounts.begin_approval(ctx, ADMIN, reg.device_id,
+                                                   fingerprint=reg.fingerprint))
+        except Exception as exc:  # noqa: BLE001 - a asserção mostra o que falhou
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(r,)) for r in regs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert sorted(t.ssh_uid for t in tickets) == list(range(20000, 20006))
+
+
 def test_only_pending_devices_are_approved(ctx):
     with_admin(ctx)
     reg = enroll(ctx, code_for(ctx), 1)

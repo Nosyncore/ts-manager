@@ -51,8 +51,11 @@ class Flaky:
         self.fail[verb] = [ProvisionError(kind, f"{verb} quebrou") for _ in range(times)]
         return self
 
-    def create_device(self, account, project, key):
-        return self._do("create_device", account, project, key)
+    def create_device(self, account, project, uid, key):
+        return self._do("create_device", account, project, uid, key)
+
+    def create_disabled_device(self, account, project, uid):
+        return self._do("create_disabled_device", account, project, uid)
 
     def disable_device(self, account):
         return self._do("disable_device", account)
@@ -95,7 +98,7 @@ def ops(ctx, did):
 def pending(ctx, uid="dev1", key=80) -> tuple[str, str]:
     """Solicitação ``pending`` de ``uid`` (admin semeado); devolve (device_id, fingerprint)."""
     if not _has_user(ctx, "adm"):
-        seed_user(ctx, "adm", role="admin", key=1000)
+        seed_user(ctx, "adm", role="admin", key=1000, ssh_uid=29999)
     did = str(uuid.UUID(int=key << 96))
     seed_user(ctx, uid, did=did, key=key, device_status="pending")
     return did, parse_public_key(fake_key(key)).fingerprint
@@ -159,6 +162,27 @@ def test_create_failure_returns_to_pending_and_disables(svc, ctx, prov):
     (lambda i: dataclasses.replace(i, gate=dataclasses.replace(i.gate, group="tsm-ws")),
      "portão do workspace fora do esperado"),
     (lambda i: dataclasses.replace(i, tree=None), "tree do workspace fora do esperado"),
+    (lambda i: dataclasses.replace(i, uid=20777), "UID da conta difere do banco (20777, "
+     "esperado 20000)"),
+    (lambda i: dataclasses.replace(i, gid=20777), "GID da conta difere do banco (20777, "
+     "esperado 20000)"),
+    (lambda i: dataclasses.replace(i, gate=dataclasses.replace(i.gate, uid=1005)),
+     "portão do workspace com outro dono (1005, esperado 20000)"),
+    (lambda i: dataclasses.replace(i, tree=dataclasses.replace(i.tree, uid=1005)),
+     "tree do workspace com outro dono (1005, esperado 20000)"),
+    (lambda i: dataclasses.replace(i, agent=dataclasses.replace(i.agent, mutagen=None)),
+     "agente Mutagen: ~/.mutagen fora do esperado"),
+    (lambda i: dataclasses.replace(i, agent=dataclasses.replace(
+        i.agent, agents=dataclasses.replace(i.agent.agents, uid=20000))),
+     "agente Mutagen: ~/.mutagen/agents fora do esperado"),
+    (lambda i: dataclasses.replace(i, agent=dataclasses.replace(
+        i.agent, version=dataclasses.replace(i.agent.version, kind="link"))),
+     "agente Mutagen: diretório da versão do agente fora do esperado"),
+    (lambda i: dataclasses.replace(i, agent=dataclasses.replace(i.agent, link=None)),
+     "agente Mutagen: link para o agente da imagem ausente ou trocado"),
+    (lambda i: dataclasses.replace(i, agent=dataclasses.replace(
+        i.agent, link=dataclasses.replace(i.agent.link, target="/tmp/agente"))),
+     "agente Mutagen: link para o agente da imagem ausente ou trocado"),
 ])
 def test_failed_check_returns_to_pending_and_disables(svc, ctx, prov, tamper, problem):
     did, fp = pending(ctx)
@@ -221,7 +245,7 @@ def test_recover_after_crash_before_the_helper(svc, ctx, prov):
 def test_recover_after_crash_between_helper_and_final_transaction(svc, ctx, prov):
     did, fp = pending(ctx)
     ticket = accounts.begin_approval(ctx, ADMIN, did, fingerprint=fp)
-    prov.inner.create_device(ticket.ssh_account, "demo", ticket.public_key)
+    prov.inner.create_device(ticket.ssh_account, "demo", ticket.ssh_uid, ticket.public_key)
     [result] = svc.recover()
     assert result.status == "done"
     assert device(ctx, did).status == "active"
@@ -388,3 +412,46 @@ def test_operation_of_a_device_without_account_is_abandoned(svc, ctx):
     op_id = accounts.revoke(ctx, OPERATOR, did)
     result = svc.run_op(op_id)
     assert (result.status, result.error) == ("failed", "dispositivo sem conta")
+
+
+def test_approval_creates_the_account_with_the_allocated_uid(svc, ctx, prov):
+    did, fp = pending(ctx)
+    svc.approve(ADMIN, did, fp)
+    d = device(ctx, did)
+    assert d.ssh_uid == 20000
+    assert state(prov, d.ssh_account).uid == 20000
+
+
+def test_create_of_a_device_without_uid_fails(svc, ctx, prov):
+    did, fp = pending(ctx)
+    ticket = accounts.begin_approval(ctx, ADMIN, did, fingerprint=fp)
+    with ctx.repo.write() as tx:
+        tx.update_device(did, ssh_uid=None)
+    result = svc.run_op(ticket.op_id)
+    assert (result.status, result.error) == ("failed", "dispositivo sem UID")
+    assert "create_device" not in prov.verbs()
+
+
+def test_layout_without_agent_information_is_accepted(svc, ctx, prov):
+    did, _ = approved(svc, ctx)
+    d = device(ctx, did)
+    insp = dataclasses.replace(state(prov, d.ssh_account), agent=None)
+    assert svc.created_problem(insp, d) is None
+
+
+def test_restored_disabled_problem(svc, ctx, prov):
+    did, _ = approved(svc, ctx)
+    svc.revoke(ADMIN, did)
+    d = device(ctx, did)
+    insp = state(prov, d.ssh_account)
+    assert svc.restored_disabled_problem(insp, d) is None
+    assert svc.restored_disabled_problem(dataclasses.replace(insp, exists=False), d) == \
+        "conta não existe"
+    assert svc.restored_disabled_problem(dataclasses.replace(insp, expired=False), d) == \
+        "conta não expirada"
+    assert svc.restored_disabled_problem(dataclasses.replace(insp, processes=2), d) == \
+        "processos ativos: 2"
+    assert svc.restored_disabled_problem(dataclasses.replace(insp, uid=1), d).startswith(
+        "UID da conta difere")
+    assert svc.restored_disabled_problem(dataclasses.replace(insp, gate=None), d) == \
+        "portão do workspace fora do esperado"

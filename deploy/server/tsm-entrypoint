@@ -2,8 +2,9 @@
 """tsm-entrypoint: subida do contêiner do TS Manager (executado como root, filho do tini).
 
 Uso:
-    tsm-entrypoint [run]    confere e prepara o estado, roda ``sshd -t`` e o ``migrate`` e
-                            supervisiona o sshd e o Manager
+    tsm-entrypoint [run]    confere e prepara o estado, roda ``sshd -t``, o ``migrate`` e o
+                            ``reconcile`` (contas SSH a partir do banco) e supervisiona o
+                            sshd e o Manager
     tsm-entrypoint prepare  só confere e prepara o estado (a config é opcional)
 
 Estado em /srv/ts (diretório do host montado no contêiner). Nada é corrigido em silêncio:
@@ -19,7 +20,12 @@ conferido antes da primeira alteração, então uma recusa não deixa o estado p
 Cada componente é aberto sem seguir links (``O_NOFOLLOW``) a partir do descritor da raiz.
 A config do Manager define os projetos do helper: /etc/tsm/provision.json é gerado a partir
 do modelo da imagem e dos ``projects`` da config, que precisa ter o mesmo ``root`` e os
-mesmos grupos do modelo.
+mesmos grupos do modelo; a faixa de UIDs das contas de dispositivo
+(``provisioner.uid_range``, padrão 20000-29999) também vai para ele e não pode conter os IDs
+fixos da imagem (``tsm-manager`` e grupos).
+
+Antes de o sshd subir, ``tsm-manager reconcile`` (como tsm-manager) recria ou confere as
+contas de todos os dispositivos a partir do banco; estado divergente encerra o contêiner.
 
 Supervisão: o sshd (root) e o ``tsm-manager serve`` (como tsm-manager, com os grupos do
 sistema e ambiente reconstruído) rodam lado a lado; se um sair, o outro recebe SIGTERM (e
@@ -59,6 +65,9 @@ SSHD_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 STOP_TIMEOUT_S = 20.0
 POLL_S = 0.1
 MAX_CONFIG_BYTES = 1024 * 1024
+DEFAULT_UID_RANGE = (20000, 29999)
+UID_LIMITS = (1000, 60000)
+TEMPLATE_GROUPS = ("devices_group", "shared_group", "workspace_group", "manager_group")
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 USAGE = "uso: tsm-entrypoint [run | prepare]\n"
@@ -74,7 +83,7 @@ CONFIG_MODE = 0o640
 PRIVATE_KEY_MODE = 0o600
 PUBLIC_KEY_MODE = 0o644
 PROVISION_MODE = 0o644
-PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")  # com fullmatch
 # Campos da config do Manager que precisam ser iguais aos do modelo do helper.
 SHARED_FIELDS = ("shared_group", "workspace_group")
 
@@ -428,8 +437,41 @@ def read_config(sys_, root_fd: int, *, required: bool, etc_exists: bool) -> dict
     return cfg
 
 
-def provision_for(cfg: dict, template: dict) -> bytes:
-    """Config do helper: o modelo da imagem com os projetos da config do Manager."""
+def uid_range_for(cfg: dict, reserved: frozenset[int]) -> list[int]:
+    """``provisioner.uid_range`` da config (ou o padrão), conferida como no Manager e sem os
+    IDs fixos da imagem."""
+    provisioner = cfg.get("provisioner")
+    value = (provisioner.get("uid_range", list(DEFAULT_UID_RANGE))
+             if isinstance(provisioner, dict) else list(DEFAULT_UID_RANGE))
+    lo_limit, hi_limit = UID_LIMITS
+    if not (isinstance(value, list) and len(value) == 2 and all(
+            isinstance(v, int) and not isinstance(v, bool) for v in value)
+            and lo_limit <= value[0] <= value[1] <= hi_limit):
+        raise Refused(f"{CONFIG_PATH}: provisioner.uid_range deve ser [início, fim] com "
+                      f"{lo_limit} <= início <= fim <= {hi_limit}")
+    inside = sorted(i for i in reserved if value[0] <= i <= value[1])
+    if inside:
+        raise Refused(f"{CONFIG_PATH}: provisioner.uid_range {value[0]}-{value[1]} contém o "
+                      f"ID fixo {inside[0]} da imagem")
+    return list(value)
+
+
+def reserved_ids(sys_, template: dict) -> frozenset[int]:
+    """UID do ``tsm-manager`` e GIDs dos grupos fixos do modelo, presentes na imagem."""
+    ids = set()
+    pw = sys_.getpwnam(MANAGER_USER)
+    if pw is not None:
+        ids.add(pw[0])
+    for key in TEMPLATE_GROUPS:
+        name = template.get(key)
+        gid = sys_.getgrnam(name) if isinstance(name, str) else None
+        if gid is not None:
+            ids.add(gid)
+    return frozenset(ids)
+
+
+def provision_for(cfg: dict, template: dict, reserved: frozenset[int] = frozenset()) -> bytes:
+    """Config do helper: o modelo da imagem com os projetos e a faixa de UIDs da config."""
     if cfg.get("root") != template["root"]:
         raise Refused(f"{CONFIG_PATH}: root deve ser {template['root']}")
     for key in SHARED_FIELDS:
@@ -441,10 +483,12 @@ def provision_for(cfg: dict, template: dict) -> bytes:
     ids = []
     for p in projects:
         pid = p.get("id") if isinstance(p, dict) else None
-        if not isinstance(pid, str) or not PROJECT_RE.match(pid) or pid in ids:
+        if not isinstance(pid, str) or not PROJECT_RE.fullmatch(pid) or pid in ids:
             raise Refused(f"{CONFIG_PATH}: id de projeto inválido ou repetido: {pid!r}")
         ids.append(pid)
-    return (json.dumps({**template, "projects": ids}, indent=2) + "\n").encode()
+    uid_range = uid_range_for(cfg, reserved)
+    return (json.dumps({**template, "projects": ids, "uid_range": uid_range}, indent=2)
+            + "\n").encode()
 
 
 def install_provision(sys_, data: bytes) -> None:
@@ -472,7 +516,8 @@ def prepare(sys_, out, *, require_config: bool) -> bool:
         new_key = "ssh" in missing or check_host_key(sys_, root_fd)
         cfg = read_config(sys_, root_fd, required=require_config,
                           etc_exists="etc" not in missing)
-        provision = provision_for(cfg, template) if cfg is not None else None
+        provision = (provision_for(cfg, template, reserved_ids(sys_, template))
+                     if cfg is not None else None)
         create_dirs(sys_, root_fd, missing, out)
         if new_key:
             generate_host_key(sys_, root_fd, out)
@@ -582,11 +627,16 @@ def run(sys_, out) -> int:
             _say(out, f"sshd -t recusou a configuração (código {code})")
             return EXIT_FAIL
         code, _ = sys_.run([MANAGER_BIN, "migrate", "--config", CONFIG_PATH], identity)
+        if code != 0:
+            _say(out, f"migrate falhou (código {code}); o Manager não sobe")
+            return EXIT_FAIL
+        # contas SSH a partir do banco antes de o sshd aceitar logins
+        code, _ = sys_.run([MANAGER_BIN, "reconcile", "--config", CONFIG_PATH], identity)
+        if code != 0:
+            _say(out, f"reconcile falhou (código {code}); o Manager não sobe")
+            return EXIT_FAIL
     except OSError as exc:
         _say(out, f"verificação antes da subida não executou: {_system_error(exc)}")
-        return EXIT_FAIL
-    if code != 0:
-        _say(out, f"migrate falhou (código {code}); o Manager não sobe")
         return EXIT_FAIL
     return Supervisor(sys_, out).run([
         ("sshd", [SSHD, "-D", "-e"], None),

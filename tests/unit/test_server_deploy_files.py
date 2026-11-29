@@ -14,6 +14,7 @@ from tests.conftest import REPO_ROOT
 from tests.unit.test_provision_helper import H as HELPER
 from tests.unit.test_server_entrypoint import E as ENTRYPOINT
 from tests.unit.test_ssh_gate import G as GATE
+from tsm_manager import config as MANAGER_CONFIG
 
 DEPLOY = REPO_ROOT / "deploy" / "server"
 FIXTURE = REPO_ROOT / "tests" / "fixtures" / "manager"
@@ -57,7 +58,9 @@ def test_capabilities_are_a_subset_of_the_docker_defaults():
 def test_provision_template_plus_projects_is_a_valid_helper_config():
     template = json.loads((DEPLOY / "provision.json").read_text("utf-8"))
     assert "projects" not in template
-    cfg = HELPER.parse_config(json.dumps({**template, "projects": ["demo"]}))
+    assert "uid_range" not in template  # vem da config do Manager
+    cfg = HELPER.parse_config(json.dumps({**template, "projects": ["demo"],
+                                          "uid_range": [20000, 29999]}))
     assert cfg.root == ENTRYPOINT.ROOT
     assert cfg.manager_group == ENTRYPOINT.MANAGER_USER
     assert cfg.keys_dir == "/etc/tsm/authorized_keys"
@@ -70,15 +73,20 @@ def test_manager_model_matches_the_image():
     assert model["root"] == template["root"] == ENTRYPOINT.ROOT
     for key in ENTRYPOINT.SHARED_FIELDS:
         assert model[key] == template[key], key
-    assert model["provisioner"] == {"mode": "sudo", "helper": HELPER_PATH}
+    assert model["provisioner"] == {"mode": "sudo", "helper": HELPER_PATH,
+                                    "uid_range": [20000, 29999]}
     assert model["ssh"]["host_key_files"] == [
         f"{ENTRYPOINT.ROOT}/ssh/{ENTRYPOINT.HOST_KEY}.pub"]
     assert model["ssh"]["devices_group"] == template["devices_group"]
     assert model["ssh"]["port"] == 2222
     assert [p["id"] for p in model["projects"]] == ["demo"]
     # a config do Manager gera a do helper sem recusa
-    data = ENTRYPOINT.provision_for(model, template)
-    assert HELPER.parse_config(data.decode()).projects == ("demo",)
+    data = ENTRYPOINT.provision_for(model, template, frozenset({19000, 19001, 19002, 19003}))
+    cfg = HELPER.parse_config(data.decode())
+    assert cfg.projects == ("demo",) and cfg.uid_range == (20000, 29999)
+    # mesma faixa padrão e mesmos limites no Manager, no entrypoint e no helper
+    assert cfg.uid_range == MANAGER_CONFIG.DEFAULT_UID_RANGE == ENTRYPOINT.DEFAULT_UID_RANGE
+    assert MANAGER_CONFIG.UID_LIMITS == ENTRYPOINT.UID_LIMITS == HELPER.UID_LIMITS
 
 
 def test_sudoers_allows_only_the_helper():

@@ -26,11 +26,15 @@ from tsm_manager.db.repository import Binding, Device, ProvisioningOp, User
 from tsm_manager.identity import accounts
 from tsm_manager.identity.base import Actor, IdentityContext, IdentityError
 from tsm_manager.provisioning.provisioner import (
+    AGENT_PATH,
+    AGENTS_DIR_MODE,
     GATE_MODE,
     HOME_MODE,
+    MUTAGEN_DIR_MODE,
     TREE_MODE,
     AccountPolicy,
-    DirInfo,
+    AgentEntry,
+    AgentLink,
     Inspection,
     Provisioner,
     ProvisionError,
@@ -138,9 +142,11 @@ class ProvisioningService:
         account = device.ssh_account
         if target.user.status != "active":
             problem: str | None = "usuário bloqueado"
+        elif device.ssh_uid is None:  # a aprovação grava o UID junto com a conta
+            problem = "dispositivo sem UID"
         else:
             try:
-                self.provisioner.create_device(account, target.project_id,
+                self.provisioner.create_device(account, target.project_id, device.ssh_uid,
                                                device.public_key)
                 problem = self.created_problem(
                     self.provisioner.inspect_device(account, target.project_id), device)
@@ -162,7 +168,7 @@ class ProvisioningService:
     # ------------------------------------------------------------ conferências (também do verify)
 
     def created_problem(self, insp: Inspection, device: Device) -> str | None:
-        account = device.ssh_account
+        """Conta ativa: existe, sem expiração, com a chave do banco e o layout completo."""
         p = self.policy
         missing = sorted(p.device_groups - insp.groups)
         checks = [
@@ -170,14 +176,55 @@ class ProvisioningService:
             (insp.expired, "conta expirada"),
             (bool(missing), f"grupos ausentes: {', '.join(missing)}"),
             (insp.key_fingerprint != device.fingerprint, "chave instalada difere"),
-            (insp.home is None or insp.home.owner != account or insp.home.mode != HOME_MODE,
-             "home fora do esperado"),
-            (insp.gate != DirInfo(account, p.manager_group, GATE_MODE),
-             "portão do workspace fora do esperado"),
-            (insp.tree != DirInfo(account, p.workspace_group, TREE_MODE),
-             "tree do workspace fora do esperado"),
         ]
-        return next((message for failed, message in checks if failed), None)
+        problem = next((message for failed, message in checks if failed), None)
+        return problem or self.layout_problem(insp, device)
+
+    def restored_disabled_problem(self, insp: Inspection, device: Device) -> str | None:
+        """Conta de revogado ou bloqueado recriada: existe, expirada, sem chave nem
+        processos, com o UID do banco e o layout completo."""
+        if not insp.exists:
+            return "conta não existe"
+        return self.disabled_problem(insp) or self.layout_problem(insp, device)
+
+    def layout_problem(self, insp: Inspection, device: Device) -> str | None:
+        """UID e GID da conta iguais aos do banco; home, portão, ``tree/`` e agente com os
+        donos e modos que o helper cria."""
+        account, uid = device.ssh_account, device.ssh_uid
+        p = self.policy
+        if uid is not None and insp.uid != uid:
+            return f"UID da conta difere do banco ({insp.uid}, esperado {uid})"
+        if uid is not None and insp.gid != uid:
+            return f"GID da conta difere do banco ({insp.gid}, esperado {uid})"
+        for name, info, group, mode in (("home", insp.home, account, HOME_MODE),
+                                        ("portão do workspace", insp.gate, p.manager_group,
+                                         GATE_MODE),
+                                        ("tree do workspace", insp.tree, p.workspace_group,
+                                         TREE_MODE)):
+            if info is None or (info.owner, info.group, info.mode) != (account, group, mode):
+                return f"{name} fora do esperado"
+            if uid is not None and info.uid not in (None, uid):
+                return f"{name} com outro dono ({info.uid}, esperado {uid})"
+        return self.agent_problem(insp)
+
+    @staticmethod
+    def agent_problem(insp: Inspection) -> str | None:
+        agent = insp.agent
+        if agent is None:
+            return None  # inspeção sem o campo (conta inexistente)
+        uid = insp.uid if insp.uid is not None else -1
+        expected = [
+            ("~/.mutagen", agent.mutagen, AgentEntry("dir", uid, uid, MUTAGEN_DIR_MODE)),
+            ("~/.mutagen/agents", agent.agents, AgentEntry("dir", 0, 0, AGENTS_DIR_MODE)),
+            ("diretório da versão do agente", agent.version,
+             AgentEntry("dir", 0, 0, AGENTS_DIR_MODE)),
+        ]
+        for name, got, want in expected:
+            if got != want:
+                return f"agente Mutagen: {name} fora do esperado"
+        if agent.link != AgentLink("link", AGENT_PATH):
+            return "agente Mutagen: link para o agente da imagem ausente ou trocado"
+        return None
 
     @staticmethod
     def disabled_problem(insp: Inspection) -> str | None:

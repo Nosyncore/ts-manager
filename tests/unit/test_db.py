@@ -168,13 +168,13 @@ def test_load_migrations_validates():
 
 def test_packaged_migrations_load():
     migs = packaged_migrations()
-    assert [m.name for m in migs] == ["identity", "state"]
+    assert [m.name for m in migs] == ["identity", "state", "device_uid"]
 
 
 def test_upgrade_fresh_database(db):
-    assert upgrade(db, clock=lambda: T0, new_id=lambda: "server-1") == [1, 2]
+    assert upgrade(db, clock=lambda: T0, new_id=lambda: "server-1") == [1, 2, 3]
     st = schema_status(db)
-    assert st.up_to_date and st.current == st.latest == 2
+    assert st.up_to_date and st.current == st.latest == 3
     assert server_id(db) == "server-1"
     with db.read() as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master "
@@ -198,7 +198,7 @@ def test_upgrade_with_backup(db, tmp_path):
     assert upgrade(db, migrations=migs[:1], backup_dir=backups, clock=lambda: T0) == [1]
     assert not backups.exists()  # banco novo: nada a preservar
     assert schema_status(db, migs).pending == migs[1:]
-    assert upgrade(db, migrations=migs, backup_dir=backups, clock=lambda: T0) == [2]
+    assert upgrade(db, migrations=migs, backup_dir=backups, clock=lambda: T0) == [2, 3]
     copies = list(backups.iterdir())
     assert len(copies) == 1 and copies[0].name == "manager-v0001-20261126T120000.db"
     old = sqlite3.connect(copies[0])
@@ -359,6 +359,51 @@ def test_devices(repo):
         assert [d.id for d in tx.list_devices(status=["active", "pending"], user_id="u1")] \
             == ["d1", "d2"]
         assert [d.id for d in tx.list_devices()] == ["d1", "d2"]
+
+
+def test_device_uid_migration_keeps_existing_devices(db, tmp_path):
+    migs = packaged_migrations()
+    upgrade(db, migrations=migs[:2], clock=lambda: T0, new_id=lambda: "server-1")
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO users VALUES ('u1', 'Ana', 'developer', 'active', ?, ?)",
+                     (at(), at()))
+        conn.execute("INSERT INTO invites (id, code_sha256, kind, role, project_id, created_at, "
+                     "expires_at) VALUES ('i1', 'h1', 'new_user', 'developer', 'demo', ?, ?)",
+                     (at(), at(60)))
+        conn.execute("INSERT INTO devices (id, user_id, name, public_key, fingerprint, status, "
+                     "ssh_account, invite_id, created_at) VALUES ('d1', 'u1', 'pc', 'k', "
+                     "'SHA256:d1', 'active', 'tsm-d-aaaaaaaaaaaa', 'i1', ?)", (at(),))
+    backups = tmp_path / "backups"
+    assert upgrade(db, migrations=migs, backup_dir=backups, clock=lambda: T0) == [3]
+    assert [p.name for p in backups.iterdir()] == ["manager-v0002-20261126T120000.db"]
+    repo = Repository(db)
+    with repo.read() as tx:
+        d1 = tx.get_device("d1")
+    assert (d1.ssh_account, d1.ssh_uid, d1.status) == ("tsm-d-aaaaaaaaaaaa", None, "active")
+    assert server_id(db) == "server-1"
+
+
+def test_device_uid_unique_and_checked(repo):
+    with repo.write() as tx:
+        seed_device(tx, "d1")
+        tx.insert_invite(invite("i2"))
+        tx.insert_device(device("d2", iid="i2"))
+        tx.insert_invite(invite("i3"))
+        tx.insert_device(device("d3", iid="i3"))  # sem conta e sem UID: vários NULL
+        assert tx.update_device("d1", ssh_account="tsm-d-aaaaaaaaaaaa", ssh_uid=20000)
+        tx.update_device("d2", ssh_account="tsm-d-bbbbbbbbbbbb")
+        with pytest.raises(RepositoryConflict):  # UID único
+            tx.update_device("d2", ssh_uid=20000)
+        with pytest.raises(sqlite3.IntegrityError):  # UID sem conta
+            tx.conn.execute("UPDATE devices SET ssh_uid = 20005 WHERE id = 'd3'")
+        with pytest.raises(sqlite3.IntegrityError):  # UID não positivo
+            tx.conn.execute("UPDATE devices SET ssh_uid = 0 WHERE id = 'd2'")
+        assert tx.update_device("d2", ssh_uid=29999)
+        assert tx.used_uids(20000, 29998) == {20000}
+        assert tx.used_uids(20000, 29999) == {20000, 29999}
+    with repo.read() as tx:
+        assert tx.get_device("d1").ssh_uid == 20000
+        assert tx.get_device("d3").ssh_uid is None
 
 
 def test_invites(repo):

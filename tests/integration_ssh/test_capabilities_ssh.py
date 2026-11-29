@@ -6,7 +6,8 @@ e PAM, ``sudo``, helper, Manager e Mutagen). Aqui se confere a lista vista de de
 contêineres (o de teste e o de produção) e, para cada capacidade, que um contêiner de
 produção sem ela quebra algum passo da sonda: nenhuma está na lista sem necessidade. A
 sonda inclui a subida pelo entrypoint (preparo de ``/srv/ts``, chave de host, ``migrate``,
-sshd e Manager), sob a lista testada.
+``reconcile``, sshd e Manager), sob a lista testada, e os verbos do helper com UID fixo
+(``groupadd``/``useradd --uid``), inclusive a criação de conta já desativada.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from tests.integration_ssh.device_box import GATE_MESSAGE, GATE_REFUSED
 pytestmark = [pytest.mark.ssh, pytest.mark.timeout(3600)]
 
 ACCOUNT = "tsm-d-0123456789ab"
+DISABLED = "tsm-d-0123456789ac"
 WS = "/srv/ts/projects/demo/workspaces"
 KEY = "/root/probe_key"
 SSH = (f"ssh -i {KEY} -o BatchMode=yes -o StrictHostKeyChecking=no "
@@ -122,8 +124,8 @@ def _step(probe: Probe, name: str, ok: bool, detail: str) -> bool:
 
 
 def run_probe(image: str, capabilities: tuple[str, ...]) -> Probe:
-    """Subida pelo entrypoint, ``sudo`` + helper (os cinco verbos) e login SSH num contêiner
-    de produção com ``capabilities``.
+    """Subida pelo entrypoint (com o ``reconcile``), ``sudo`` + helper (os seis verbos, com UID
+    fixo) e login SSH num contêiner de produção com ``capabilities``.
 
     Fora da sonda, com as capacidades padrão, só a entrada do operador (``etc/manager.json``).
     Para no primeiro passo que falha; os seguintes dependem dele.
@@ -153,7 +155,7 @@ def run_probe(image: str, capabilities: tuple[str, ...]) -> Probe:
             ok = r.returncode == 0 and json.loads(reply[0]).get("ok") is True
             return _step(probe, argv[0], ok, f"código {r.returncode}: {r.stdout}{r.stderr}")
 
-        if not helper("create-device", ACCOUNT, "demo", stdin=key + "\n"):
+        if not helper("create-device", ACCOUNT, "demo", "20001", stdin=key + "\n"):
             return probe
         r = c.sh(f"{SSH} true", check=False)
         ok = r.returncode == GATE_REFUSED and GATE_MESSAGE in r.stderr
@@ -175,7 +177,15 @@ def run_probe(image: str, capabilities: tuple[str, ...]) -> Probe:
             return probe
         left = c.sh(f"ls -d /home/{ACCOUNT} {WS}/{ACCOUNT} 2>/dev/null; id {ACCOUNT} 2>&1",
                     check=False).stdout
-        _step(probe, "conta removida", "no such user" in left and "/home" not in left, left)
+        if not _step(probe, "conta removida", "no such user" in left and "/home" not in left,
+                     left):
+            return probe
+        if not helper("create-disabled-device", DISABLED, "demo", "20002"):
+            return probe
+        r = c.sh(f"getent passwd {DISABLED}; getent shadow {DISABLED}", check=False)
+        fields = [line.split(":") for line in r.stdout.splitlines()]
+        ok = len(fields) == 2 and fields[0][2] == "20002" and fields[1][7] == "1"
+        _step(probe, "conta desativada", ok, r.stdout + r.stderr)
         return probe
     finally:
         docker("rm", "-f", name, check=False)

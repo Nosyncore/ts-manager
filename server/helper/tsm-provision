@@ -4,16 +4,22 @@
 Invocado pelo Manager como ``sudo -n /usr/local/libexec/tsm-provision <verbo> <args>``.
 Script único, só stdlib; não importa nada da venv do Manager. Verbos (idempotentes):
 
-    create-device  <conta> <projeto>   chave pública pela entrada padrão
-    disable-device <conta>
-    enable-device  <conta>             chave pública pela entrada padrão
-    delete-device  <conta> <projeto>
-    inspect-device <conta> <projeto>
+    create-device          <conta> <projeto> <uid>   chave pública pela entrada padrão
+    create-disabled-device <conta> <projeto> <uid>   conta expirada e sem chave
+    disable-device         <conta>
+    enable-device          <conta>                   chave pública pela entrada padrão
+    delete-device          <conta> <projeto>
+    inspect-device         <conta> <projeto>
 
 Regras:
 - config fixa em /etc/tsm/provision.json; nenhum caminho vem de argumento ou ambiente;
 - a conta casa ^tsm-d-[0-9a-f]{12}$ e o prefixo da config; o projeto está na lista da
   config; a chave é exatamente uma linha "ssh-ed25519 <base64>" (blob de 51 bytes);
+- o UID vem do Manager e está na faixa ``uid_range`` da config; o grupo próprio da conta tem
+  GID = UID. Conta existente com outro UID, UID ou GID de outra conta ou grupo, e home,
+  portão ou tree/ de outro dono são recusados (conflito) antes de qualquer alteração: o
+  estado divergente nunca é corrigido em silêncio (dono 0 é aceito: diretório criado por
+  uma execução interrompida antes do chown);
 - binários por caminho absoluto, lista de argumentos, ambiente limpo;
 - diretórios e arquivos manipulados por descritor, sem seguir symlink;
 - a chave autorizada fica em <keys_dir>/<conta> (root:root 0644), fora do home da conta;
@@ -45,6 +51,7 @@ SHADOW_PATH = "/etc/shadow"
 USERADD = "/usr/sbin/useradd"
 USERMOD = "/usr/sbin/usermod"
 USERDEL = "/usr/sbin/userdel"
+GROUPADD = "/usr/sbin/groupadd"
 PKILL = "/usr/bin/pkill"
 PGREP = "/usr/bin/pgrep"
 LOGGER = "/usr/bin/logger"
@@ -69,12 +76,15 @@ KEY_FILE_MODE = 0o644
 MUTAGEN_DIR_MODE = 0o700
 AGENTS_DIR_MODE = 0o755
 
-ACCOUNT_RE = re.compile(r"^tsm-d-[0-9a-f]{12}$")
-PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
-GROUP_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-PREFIX_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}-$")
-KEY_RE = re.compile(r"^ssh-ed25519 ([A-Za-z0-9+/]+={0,2})$")
-ABS_PATH_RE = re.compile(r"^(/[A-Za-z0-9._-]+)+$")
+# Sempre com fullmatch: com match e "$", um fim de linha no valor passaria.
+ACCOUNT_RE = re.compile(r"tsm-d-[0-9a-f]{12}")
+PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+GROUP_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+PREFIX_RE = re.compile(r"[a-z][a-z0-9-]{0,15}-")
+KEY_RE = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]+={0,2})")
+ABS_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
+UID_RE = re.compile(r"[1-9][0-9]{0,9}")
+UID_LIMITS = (1000, 60000)
 
 
 class Invalid(Exception):
@@ -102,6 +112,7 @@ class Config:
     manager_group: str
     keys_dir: str
     projects: tuple[str, ...]
+    uid_range: tuple[int, int] = (20000, 29999)
     process_wait_s: float = 10.0
 
     @property
@@ -110,7 +121,7 @@ class Config:
 
 
 def _abs_path(value: object, name: str) -> str:
-    if not isinstance(value, str) or not ABS_PATH_RE.match(value) or any(
+    if not isinstance(value, str) or not ABS_PATH_RE.fullmatch(value) or any(
             part in (".", "..") for part in value.split("/")):
         raise Failure(f"config: {name} inválido")
     return value
@@ -124,7 +135,7 @@ def parse_config(text: str) -> Config:
     if not isinstance(raw, dict):
         raise Failure("config: esperado objeto")
     expected = {"root", "account_prefix", "devices_group", "shared_group", "workspace_group",
-                "manager_group", "keys_dir", "projects", "process_wait_s"}
+                "manager_group", "keys_dir", "projects", "uid_range", "process_wait_s"}
     unknown = set(raw) - expected
     missing = expected - {"process_wait_s"} - set(raw)
     if unknown or missing:
@@ -132,32 +143,47 @@ def parse_config(text: str) -> Config:
     groups = {}
     for name in ("devices_group", "shared_group", "workspace_group", "manager_group"):
         value = raw[name]
-        if not isinstance(value, str) or not GROUP_RE.match(value):
+        if not isinstance(value, str) or not GROUP_RE.fullmatch(value):
             raise Failure(f"config: {name} inválido")
         groups[name] = value
     prefix = raw["account_prefix"]
-    if not isinstance(prefix, str) or not PREFIX_RE.match(prefix):
+    if not isinstance(prefix, str) or not PREFIX_RE.fullmatch(prefix):
         raise Failure("config: account_prefix inválido")
     projects = raw["projects"]
     if not isinstance(projects, list) or not projects or not all(
-            isinstance(p, str) and PROJECT_RE.match(p) for p in projects):
+            isinstance(p, str) and PROJECT_RE.fullmatch(p) for p in projects):
         raise Failure("config: projects inválido")
     wait = raw.get("process_wait_s", 10.0)
     if isinstance(wait, bool) or not isinstance(wait, int | float) or not 0 < wait <= 120:
         raise Failure("config: process_wait_s inválido")
+    uids = raw["uid_range"]
+    if not (isinstance(uids, list) and len(uids) == 2 and all(
+            isinstance(u, int) and not isinstance(u, bool) for u in uids)
+            and UID_LIMITS[0] <= uids[0] <= uids[1] <= UID_LIMITS[1]):
+        raise Failure("config: uid_range inválido")
     return Config(root=_abs_path(raw["root"], "root"), account_prefix=prefix,
                   keys_dir=_abs_path(raw["keys_dir"], "keys_dir"), projects=tuple(projects),
-                  process_wait_s=float(wait), **groups)
+                  uid_range=(uids[0], uids[1]), process_wait_s=float(wait), **groups)
 
 
 def check_account(cfg: Config, value: str) -> str:
-    if not ACCOUNT_RE.match(value) or not value.startswith(cfg.account_prefix):
+    if not ACCOUNT_RE.fullmatch(value) or not value.startswith(cfg.account_prefix):
         raise Invalid("conta inválida")
     return value
 
 
+def check_uid(cfg: Config, value: str) -> int:
+    if not UID_RE.fullmatch(value):
+        raise Invalid("UID inválido")
+    uid = int(value)
+    lo, hi = cfg.uid_range
+    if not lo <= uid <= hi:
+        raise Invalid(f"UID fora da faixa {lo}-{hi}")
+    return uid
+
+
 def check_project(cfg: Config, value: str) -> str:
-    if not PROJECT_RE.match(value) or value not in cfg.projects:
+    if not PROJECT_RE.fullmatch(value) or value not in cfg.projects:
         raise Invalid("projeto não permitido")
     return value
 
@@ -172,7 +198,7 @@ def parse_key(data: bytes) -> tuple[str, str]:
         raise Invalid("chave com bytes fora do ASCII") from exc
     if text.endswith("\n"):
         text = text[:-1]
-    match = KEY_RE.match(text)
+    match = KEY_RE.fullmatch(text)
     if match is None:
         raise Invalid("chave deve ser uma linha 'ssh-ed25519 <base64>'")
     encoded = match.group(1)
@@ -325,10 +351,25 @@ class RealSystem:
             return None
         return PwEntry(p.pw_name, p.pw_uid, p.pw_gid, p.pw_dir)
 
+    def getpwuid(self, uid: int) -> PwEntry | None:
+        import pwd
+        try:
+            p = pwd.getpwuid(uid)
+        except KeyError:
+            return None
+        return PwEntry(p.pw_name, p.pw_uid, p.pw_gid, p.pw_dir)
+
     def getgrnam(self, name: str) -> int | None:
         import grp
         try:
             return grp.getgrnam(name).gr_gid
+        except KeyError:
+            return None
+
+    def getgrgid(self, gid: int) -> str | None:
+        import grp
+        try:
+            return grp.getgrgid(gid).gr_name
         except KeyError:
             return None
 
@@ -481,53 +522,104 @@ class Helper:
 
     # ------------------------------------------------------------ verbos
 
-    def create_device(self, account: str, project: str, key: bytes) -> dict:
-        line, _ = parse_key(key)
+    def _check_identity(self, account: str, uid: int) -> PwEntry | None:
+        """Conta, UID e grupo próprio coerentes; devolve a conta existente (ou ``None``)."""
+        user = self.sys.getpwnam(account)
+        if user is not None and user.uid != uid:
+            raise Conflict(f"conta existente com outro UID ({user.uid}, esperado {uid})")
+        other = self.sys.getpwuid(uid)
+        if other is not None and other.name != account:
+            raise Conflict(f"UID {uid} pertence a outra conta ({other.name})")
+        group = self.sys.getgrgid(uid)
+        if group is not None and group != account:
+            raise Conflict(f"GID {uid} pertence a outro grupo ({group})")
+        gid = self.sys.getgrnam(account)
+        if gid is not None and gid != uid:
+            raise Conflict(f"grupo {account} com outro GID ({gid}, esperado {uid})")
+        if user is not None and user.gid != uid:
+            raise Conflict(f"grupo primário da conta com outro GID ({user.gid}, "
+                           f"esperado {uid})")
+        return user
+
+    def _check_owner(self, path: str, uid: int) -> bool:
+        """Diretório existente com o dono da conta (ou 0); devolve se é diretório real."""
+        st = self.sys.lstat(path)
+        if st is None or st.kind != "dir":
+            return False
+        if st.uid not in (0, uid):
+            raise Conflict(f"{path} com outro dono ({st.uid}, esperado {uid})")
+        return True
+
+    def _kill_processes(self, account: str) -> None:
+        deadline = self.sys.monotonic() + self.cfg.process_wait_s
+        while True:
+            self._run([PKILL, "-KILL", "-u", account], ok=(0, 1))
+            remaining = self._processes(account)
+            if remaining == 0:
+                return
+            if self.sys.monotonic() >= deadline:
+                raise Failure(f"{remaining} processo(s) da conta não terminaram")
+            self.sys.sleep(0.2)
+
+    def _create(self, account: str, project: str, uid: int, line: str | None) -> dict:
+        """Conta com o UID dado e o layout completo; ``line`` = ``None`` → desativada."""
         workspaces = self._workspaces(project)
         manager_gid = self._gid(self.cfg.manager_group)
         ws_gid = self._gid(self.cfg.workspace_group)
         for group in self.cfg.device_groups:
             self._gid(group)
-        user = self.sys.getpwnam(account)
-        created = user is None
+        user = self._check_identity(account, uid)
+        gate = posixpath.join(workspaces, account)
         if user is not None:
+            self._check_owner(user.home, uid)
+        if self._check_owner(gate, uid):
+            self._check_owner(posixpath.join(gate, "tree"), uid)
+        if user is not None and line is not None:
             installed = self._installed_key(account)
             if installed is not None and installed != (line + "\n").encode("ascii"):
                 raise Conflict("conta existente com outra chave")
-            # uma tentativa anterior que falhou na conferência deixou a conta expirada
-            self._run([USERMOD, "--expiredate", "", account])
+        if line is None:
+            self.sys.remove_file(self._key_path(account))
+        created = user is None
+        if user is not None:
+            # ativa: uma tentativa anterior que falhou na conferência deixou a conta expirada
+            self._run([USERMOD, "--expiredate", "" if line is not None else "1", account])
         else:
-            self._run([USERADD, "--user-group", "--create-home", "--shell", SHELL,
-                       "--password", "*", "--groups", ",".join(self.cfg.device_groups),
-                       account])
+            if self.sys.getgrnam(account) is None:
+                self._run([GROUPADD, "--gid", str(uid), account])
+            expire = [] if line is not None else ["--expiredate", "1"]
+            self._run([USERADD, "--uid", str(uid), "--gid", str(uid), "--create-home",
+                       "--shell", SHELL, "--password", "*", "--groups",
+                       ",".join(self.cfg.device_groups), *expire, account])
             user = self.sys.getpwnam(account)
-            if user is None:
-                raise Failure("conta não aparece depois do useradd")
+            if user is None or user.uid != uid:
+                raise Failure("conta não aparece com o UID pedido depois do useradd")
+        if line is None:
+            self._kill_processes(account)
         missing = [g for g in self.cfg.device_groups if g not in self.sys.user_groups(account)]
         if missing:
             self._run([USERMOD, "--append", "--groups", ",".join(missing), account])
         self._ensure_dir(user.home, user.uid, user.gid, HOME_MODE)
         self._install_agent(user)
-        gate = posixpath.join(workspaces, account)
         self._ensure_dir(gate, user.uid, manager_gid, GATE_MODE)
         self._ensure_dir(posixpath.join(gate, "tree"), user.uid, ws_gid, TREE_MODE)
-        self._install_key(account, line)
+        if line is not None:
+            self._install_key(account, line)
         return {"ok": True, "account": account, "created": created}
+
+    def create_device(self, account: str, project: str, uid: int, key: bytes) -> dict:
+        line, _ = parse_key(key)
+        return self._create(account, project, uid, line)
+
+    def create_disabled_device(self, account: str, project: str, uid: int) -> dict:
+        return self._create(account, project, uid, None)
 
     def disable_device(self, account: str) -> dict:
         self.sys.remove_file(self._key_path(account))
         if self.sys.getpwnam(account) is None:
             return {"ok": True, "account": account, "exists": False}
         self._run([USERMOD, "--expiredate", "1", account])
-        deadline = self.sys.monotonic() + self.cfg.process_wait_s
-        while True:
-            self._run([PKILL, "-KILL", "-u", account], ok=(0, 1))
-            remaining = self._processes(account)
-            if remaining == 0:
-                break
-            if self.sys.monotonic() >= deadline:
-                raise Failure(f"{remaining} processo(s) da conta não terminaram")
-            self.sys.sleep(0.2)
+        self._kill_processes(account)
         return {"ok": True, "account": account, "exists": True}
 
     def enable_device(self, account: str, key: bytes) -> dict:
@@ -557,7 +649,42 @@ class Helper:
         if st is None or st.kind != "dir":
             return None
         return {"owner": self.sys.user_name(st.uid), "group": self.sys.group_name(st.gid),
-                "mode": oct(st.mode)}
+                "uid": st.uid, "gid": st.gid, "mode": oct(st.mode)}
+
+    def _agent(self, user: PwEntry | None) -> dict | None:
+        """Layout do agente no home, lido por descritor sem seguir links (a conta é dona de
+        ``~/.mutagen``): cada diretório com tipo, dono e modo, e o link com o alvo."""
+        if user is None:
+            return None
+        state: dict = {"mutagen": None, "agents": None, "version": None, "link": None}
+        try:
+            fds = [self.sys.open_dir(user.home)]
+        except OSError:
+            return state
+        try:
+            for key, name in (("mutagen", ".mutagen"), ("agents", "agents"),
+                              ("version", AGENT_VERSION)):
+                st = self.sys.lstat_at(fds[-1], name)
+                if st is None:
+                    return state
+                state[key] = {"kind": st.kind, "uid": st.uid, "gid": st.gid,
+                              "mode": oct(st.mode)}
+                if st.kind != "dir":
+                    return state
+                try:
+                    fds.append(self.sys.open_subdir(fds[-1], name))
+                except OSError:  # trocado por link depois do lstat
+                    state[key]["kind"] = "other"
+                    return state
+            st = self.sys.lstat_at(fds[-1], AGENT_NAME)
+            if st is not None:
+                target = self.sys.readlink_at(fds[-1], AGENT_NAME) if st.kind == "link" \
+                    else None
+                state["link"] = {"kind": st.kind, "target": target}
+            return state
+        finally:
+            for fd in reversed(fds):
+                self.sys.close(fd)
 
     def inspect_device(self, account: str, project: str) -> dict:
         workspaces = self._workspaces(project)
@@ -571,15 +698,19 @@ class Helper:
                 fingerprint = "invalid"
         expire = self.sys.shadow_expire(account) if user else None
         gate = posixpath.join(workspaces, account)
+        gate_info = self._owner(gate)
         return {
             "ok": True, "account": account, "exists": user is not None,
+            "uid": user.uid if user else None, "gid": user.gid if user else None,
             "expired": expire is not None and expire <= self.sys.today(),
             "groups": self.sys.user_groups(account) if user else [],
             "key_fingerprint": fingerprint,
             "processes": self._processes(account) if user else 0,
             "home": self._owner(user.home) if user else None,
-            "gate": self._owner(gate),
-            "tree": self._owner(posixpath.join(gate, "tree")),
+            "gate": gate_info,
+            # sob um portão que não é diretório real, nada é consultado
+            "tree": self._owner(posixpath.join(gate, "tree")) if gate_info else None,
+            "agent": self._agent(user),
         }
 
 
@@ -587,7 +718,8 @@ class Helper:
 
 
 VERBS = {
-    "create-device": (2, True),
+    "create-device": (3, True),
+    "create-disabled-device": (3, False),
     "disable-device": (1, False),
     "enable-device": (1, True),
     "delete-device": (2, False),
@@ -618,12 +750,15 @@ def main(argv: list[str], stdin, stdout, stderr, system=None,
         except OSError as exc:
             raise Failure("config ilegível") from exc
         account = check_account(cfg, argv[1])
-        project = check_project(cfg, argv[2]) if nargs == 2 else None
+        project = check_project(cfg, argv[2]) if nargs >= 2 else None
+        uid = check_uid(cfg, argv[3]) if nargs == 3 else None
         key = stdin.read(MAX_KEY_BYTES + 1) if wants_key else None
         helper = Helper(cfg, system)
         match verb:
             case "create-device":
-                result = helper.create_device(account, project, key)
+                result = helper.create_device(account, project, uid, key)
+            case "create-disabled-device":
+                result = helper.create_disabled_device(account, project, uid)
             case "disable-device":
                 result = helper.disable_device(account)
             case "enable-device":
