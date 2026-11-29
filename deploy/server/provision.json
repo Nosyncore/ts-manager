@@ -6,6 +6,5 @@
   "workspace_group": "tsm-ws",
   "manager_group": "tsm-manager",
   "keys_dir": "/etc/tsm/authorized_keys",
-  "projects": ["demo"],
   "process_wait_s": 10
 }

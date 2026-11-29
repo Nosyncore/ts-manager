@@ -255,7 +255,8 @@ def test_sudo_runs_only_the_helper(box, pcs):
     assert snapshot(box) == before
     assert c.sh("test -e /tmp/pwned", check=False).returncode == 1
     for path in (HELPER, "/etc/tsm/provision.json", "/etc/sudoers.d/tsm-provision", KEYS_DIR,
-                 "/etc/tsm", "/etc/sudoers.d"):
+                 "/etc/tsm", "/etc/sudoers.d", "/srv/ts/etc", "/srv/ts/etc/manager.json",
+                 "/srv/ts/ssh", "/srv/ts/ssh/ssh_host_ed25519_key", "/srv/ts"):
         assert c.sh(f"test -w {path}", user="tsm-manager", check=False).returncode == 1, path
     # conta de dispositivo: pelo SSH o gate recusa; como a conta, nem pelo sudo nem
     # executando o helper direto

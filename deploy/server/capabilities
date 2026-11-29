@@ -1,0 +1,10 @@
+# Capacidades do contêiner do servidor: --cap-drop ALL e só estas, uma por linha.
+# Cada uma sustenta um passo medido (sem ela, o passo falha):
+CHOWN         # useradd do helper e donos dos diretórios de /srv/ts na subida
+DAC_OVERRIDE  # helper nos diretórios do Manager e da conta (create-device)
+FOWNER        # helper ajustando modos de arquivos de outro dono (create-device)
+KILL          # helper encerrando os processos da conta (disable-device)
+SETGID        # sudo, sshd e a troca para tsm-manager na subida
+SETUID        # sudo, sshd e a troca para tsm-manager na subida
+SYS_CHROOT    # privsep do sshd (login)
+# Sem NET_BIND_SERVICE: o docker run passa net.ipv4.ip_unprivileged_port_start=0.

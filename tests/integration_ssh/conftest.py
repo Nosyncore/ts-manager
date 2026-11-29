@@ -2,22 +2,28 @@
 
 - Imagem ``tests/fixtures/sshd`` (transporte): contas tsm-dev-a, tsm-dev-b, tsm-manager;
   shell de auditoria; /srv/ts em volume nomeado, outro filesystem que /home.
-- Imagem ``tests/fixtures/manager`` (Manager e contas de dispositivo): helper sob sudo,
-  sshd com ``AllowGroups tsm-devices`` e relays ``socat`` de teste para a API, um por PC.
+- Imagem do servidor (``deploy/server``): sshd das contas de dispositivo, helper sob sudo,
+  gate, agente, Manager e ``tsm-entrypoint``, como vai para a VM.
+- Imagem ``tests/fixtures/manager``, derivada da do servidor: só acrescenta os relays
+  ``socat`` de teste para a API (um por PC) e o ``tsm-box`` (sshd pela preparação do
+  entrypoint, Manager controlado pelos testes, reset entre suítes).
 - O Client usa HOME gerenciado (config SSH, known_hosts fixado, chave por dispositivo) e
   o OpenSSH do Git for Windows via ``MUTAGEN_SSH_PATH``. O ``~/.ssh`` pessoal é conferido
   por hash antes e depois de toda a sessão de testes.
 - A chave de host vem de ``docker exec`` (canal local confiável), nunca de TOFU.
 
 Variáveis:
-  TSM_SSH_PLATFORM  plataforma do contêiner (padrão linux/arm64; linux/amd64 = ciclo rápido)
-  TSM_SSH_PATH      diretório do ssh (padrão C:/Program Files/Git/usr/bin)
+  TSM_SSH_PLATFORM          plataforma do contêiner (padrão linux/arm64; linux/amd64 = ciclo
+                            rápido)
+  TSM_SSH_PATH              diretório do ssh (padrão C:/Program Files/Git/usr/bin)
+  TSM_REBUILD_MANAGER_IMAGE reconstrói a imagem do servidor e a de teste
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -272,17 +278,43 @@ def timed(fn) -> float:
     return time.monotonic() - start
 
 
+SERVER_IMAGE = f"tsm-server-test:{PLATFORM.split('/')[-1]}"
+SERVER_CONTEXT = REPO_ROOT / "deploy" / "server"
 MANAGER_IMAGE = f"tsm-manager-test:{PLATFORM.split('/')[-1]}"
 MANAGER_CONTEXT = REPO_ROOT / "tests" / "fixtures" / "manager"
 VENV = "/opt/tsm-venv/bin"
 HELPER = "/usr/local/libexec/tsm-provision"
 GATE = "/usr/local/libexec/tsm-ssh-gate"
 AGENT = "/usr/local/lib/tsm/mutagen-agent"
+ENTRYPOINT = "/usr/local/sbin/tsm-entrypoint"
+HOST_KEYS = "/srv/ts/ssh"
 AGENT_PLATFORM = PLATFORM.replace("/", "_")
-# Capacidades do contêiner do Manager: --cap-drop ALL e só estas (cada uma sustenta um
-# passo do sshd, do sudo ou do helper; test_capabilities_ssh.py confere a necessidade).
-CONTAINER_CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID",
-                          "SYS_CHROOT")
+# Arquivos da imagem conferidos por hash contra o repositório em cada contêiner.
+IMAGE_FILES = {
+    HELPER: ("server", "helper", "tsm-provision"),
+    GATE: ("server", "helper", "tsm-ssh-gate"),
+    ENTRYPOINT: ("deploy", "server", "tsm-entrypoint"),
+    "/etc/ssh/sshd_config": ("deploy", "server", "sshd_config"),
+    "/etc/sudoers.d/tsm-provision": ("deploy", "server", "sudoers"),
+    "/usr/local/share/tsm/provision.json": ("deploy", "server", "provision.json"),
+}
+# Tempo de cada build feito nesta sessão (mostrado no resumo do pytest).
+BUILD_SECONDS: dict[str, float] = {}
+
+
+def read_capabilities(path: Path = SERVER_CONTEXT / "capabilities") -> tuple[str, ...]:
+    """Lista de capacidades do contêiner (fonte única em ``deploy/server/capabilities``)."""
+    names = []
+    for line in path.read_text("utf-8").splitlines():
+        name = line.split("#", 1)[0].strip()
+        if name:
+            names.append(name)
+    return tuple(names)
+
+
+# Capacidades do contêiner do servidor: --cap-drop ALL e só estas (cada uma sustenta um
+# passo do entrypoint, do sshd, do sudo ou do helper; test_capabilities_ssh.py confere).
+CONTAINER_CAPABILITIES = read_capabilities()
 
 
 def capability_args(capabilities=CONTAINER_CAPABILITIES) -> list[str]:
@@ -313,7 +345,141 @@ def agent_bundle() -> Path:
 
 def repo_sha256(*parts: str) -> str:
     return hashlib.sha256(REPO_ROOT.joinpath(*parts).read_bytes()).hexdigest()
-API_PORT, RELAY_PORT = 8740, 8741
+
+
+def revision() -> str:
+    """Commit da árvore de trabalho, com ``-dirty`` se houver mudança não registrada."""
+    r = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=REPO_ROOT,
+                       capture_output=True, text=True, check=False)
+    return r.stdout.strip() or "unknown"
+
+
+def server_context(ctx: Path) -> None:
+    """Contexto do build da imagem do servidor: a árvore do repositório (``common/``,
+    ``server/``, ``deploy/server/``) e o agente extraído do pacote fixado, como na VM."""
+    ign = shutil.ignore_patterns("*.egg-info", "__pycache__", "build", "dist")
+    shutil.copytree(REPO_ROOT / "common", ctx / "common", ignore=ign)
+    shutil.copytree(REPO_ROOT / "server", ctx / "server", ignore=ign)
+    shutil.copytree(SERVER_CONTEXT, ctx / "deploy" / "server", ignore=ign)
+    _fetch_script().write_agent(agent_bundle(), AGENT_PLATFORM,
+                                ctx / "agent" / "mutagen-agent")
+
+
+def image_exists(tag: str) -> bool:
+    return docker("image", "inspect", tag, check=False).returncode == 0
+
+
+def layers(tag: str) -> list[str]:
+    return json.loads(docker("image", "inspect", "-f", "{{json .RootFS.Layers}}",
+                             tag).stdout)
+
+
+def derives_from(child: str, base: str) -> bool:
+    """A imagem ``child`` foi construída sobre ``base`` (camadas de ``base`` no começo)."""
+    base_layers = layers(base)
+    return layers(child)[:len(base_layers)] == base_layers
+
+
+def _timed_build(label: str, *args: str) -> None:
+    start = time.monotonic()
+    docker("build", "--platform", PLATFORM, *args, timeout=3600)
+    BUILD_SECONDS[label] = time.monotonic() - start
+
+
+def pytest_terminal_summary(terminalreporter) -> None:
+    for label, seconds in BUILD_SECONDS.items():
+        terminalreporter.write_line(f"build da imagem {label}: {seconds:.0f} s")
+
+
+@pytest.fixture(scope="session")
+def server_image() -> str:
+    """Imagem de produção (``deploy/server/Dockerfile``), construída a partir do repositório."""
+    if image_exists(SERVER_IMAGE) and not os.environ.get("TSM_REBUILD_MANAGER_IMAGE"):
+        return SERVER_IMAGE
+    with tempfile.TemporaryDirectory(prefix="tsm-server-ctx-") as ctx:
+        server_context(Path(ctx))
+        _timed_build(SERVER_IMAGE, "-f", str(Path(ctx) / "deploy" / "server" / "Dockerfile"),
+                     "--build-arg", f"AGENT_SHA256={pins.AGENT_SHA256[AGENT_PLATFORM]}",
+                     "--build-arg", f"REVISION={revision()}", "-t", SERVER_IMAGE, ctx)
+    return SERVER_IMAGE
+
+
+@pytest.fixture(scope="session")
+def manager_image(server_image) -> str:
+    """Imagem de teste: a do servidor mais o apoio de teste (``tests/fixtures/manager``)."""
+    if (image_exists(MANAGER_IMAGE) and SERVER_IMAGE not in BUILD_SECONDS
+            and derives_from(MANAGER_IMAGE, server_image)):
+        return MANAGER_IMAGE
+    _timed_build(MANAGER_IMAGE, "--build-arg", f"BASE_IMAGE={server_image}",
+                 "-t", MANAGER_IMAGE, str(MANAGER_CONTEXT))
+    return MANAGER_IMAGE
+
+
+def check_image_files(name: str) -> None:
+    """Helper, gate, entrypoint e configs = repositório; agente = hash fixado."""
+    expected = {path: repo_sha256(*parts) for path, parts in IMAGE_FILES.items()}
+    expected[AGENT] = pins.AGENT_SHA256[AGENT_PLATFORM]
+    out = docker("exec", name, "sha256sum", *expected).stdout.split()
+    installed = dict(zip(out[1::2], out[0::2], strict=True))
+    assert installed == expected, ("arquivos da imagem diferem do repositório: "
+                                   "reconstrua com TSM_REBUILD_MANAGER_IMAGE=1")
+
+
+def host_keys_of(name: str) -> list[str]:
+    keys = docker("exec", name, "sh", "-c", f"cat {HOST_KEYS}/ssh_host_*_key.pub").stdout
+    return [k for k in keys.splitlines() if k.strip()]
+
+
+API_PORT = 8740
+SERVER_CONFIG = "/srv/ts/etc/manager.json"
+
+
+def server_config() -> dict:
+    """Modelo de produção da config do Manager (``deploy/server/manager.json``)."""
+    return json.loads((SERVER_CONTEXT / "manager.json").read_text("utf-8"))
+
+
+def write_server_config(image: str, volume: str, config: dict | None = None,
+                        script: str = "") -> None:
+    """Grava no volume só a entrada do operador (``etc/manager.json``, root:tsm-manager
+    0640), num contêiner à parte; o resto do estado fica com o entrypoint. ``script`` roda
+    depois, como root, para montar estados de teste."""
+    cmd = "install -d -o root -g root -m 0755 /srv/ts/etc"
+    if config is not None:
+        cmd += (f" && cat > {SERVER_CONFIG} && chown root:tsm-manager {SERVER_CONFIG}"
+                f" && chmod 0640 {SERVER_CONFIG}")
+    if script:
+        cmd += f" && {script}"
+    docker("run", "--rm", "-i", "--platform", PLATFORM, "--entrypoint", "/bin/sh", "-v",
+           f"{volume}:/srv/ts", image, "-c", cmd,
+           input=json.dumps(config) if config is not None else "", timeout=300)
+
+
+def container_running(name: str) -> bool:
+    return docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() == "true"
+
+
+def server_healthy(name: str) -> bool:
+    """``/health`` do Manager respondendo dentro do contêiner; o contêiner que saiu falha."""
+    if not container_running(name):
+        logs = docker("logs", name, check=False)
+        raise RuntimeError("contêiner encerrou:\n" + (logs.stdout + logs.stderr)[-2000:])
+    probe = ("import urllib.request; urllib.request.urlopen("
+             f"'http://127.0.0.1:{API_PORT}/health', timeout=2)")
+    return docker("exec", name, "python3", "-c", probe, check=False).returncode == 0
+
+
+def wait_server(name: str, timeout: float = 300) -> None:
+    """Espera o ``/health``; falha logo (com o fim do log) se o contêiner encerrar."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if server_healthy(name):
+            return
+        time.sleep(1)
+    raise AssertionError(f"tempo esgotado esperando a subida de {name}")
+
+
+RELAY_PORT = 8741
 # Relays por PC: porta 8750+N do contêiner → 127.0.0.1:8740 saindo de 127.0.0.(50+N).
 PC_RELAYS = 8
 
@@ -339,27 +505,9 @@ class MgrContainer(Container):
                        check=check, timeout=600)
 
     def reset(self) -> None:
-        """Contêiner sem Manager, sem contas de dispositivo e com ``/srv/ts`` vazio."""
+        """Contêiner sem Manager, sem contas de dispositivo e com ``/srv/ts`` recém-preparado
+        (só a chave de host é preservada)."""
         self.sh("tsm-box reset")
-
-
-@pytest.fixture(scope="session")
-def manager_image() -> str:
-    if docker("image", "inspect", MANAGER_IMAGE, check=False).returncode == 0 and not \
-            os.environ.get("TSM_REBUILD_MANAGER_IMAGE"):
-        return MANAGER_IMAGE
-    with tempfile.TemporaryDirectory(prefix="tsm-mgr-ctx-") as ctx:
-        ign = shutil.ignore_patterns("*.egg-info", "__pycache__", "build", "dist")
-        shutil.copytree(REPO_ROOT / "common", Path(ctx) / "common", ignore=ign)
-        shutil.copytree(REPO_ROOT / "server", Path(ctx) / "server", ignore=ign)
-        shutil.copytree(MANAGER_CONTEXT, Path(ctx) / "manager", ignore=ign)
-        shutil.copy(MANAGER_CONTEXT / "Dockerfile", ctx)
-        _fetch_script().write_agent(agent_bundle(), AGENT_PLATFORM,
-                                    Path(ctx) / "agent" / "mutagen-agent")
-        docker("build", "--platform", PLATFORM, "--build-arg",
-               f"AGENT_SHA256={pins.AGENT_SHA256[AGENT_PLATFORM]}", "-t", MANAGER_IMAGE, ctx,
-               timeout=3600)
-    return MANAGER_IMAGE
 
 
 @pytest.fixture(scope="session")
@@ -368,26 +516,19 @@ def mgr_container(manager_image) -> Iterator[MgrContainer]:
     name, volume = f"tsm-mgr-{suffix}", f"tsm-mgr-srv-{suffix}"
     relays = [pc_relay_port(n) for n in range(1, PC_RELAYS + 1)]
     published = [a for p in [22, RELAY_PORT, *relays] for a in ("-p", f"127.0.0.1::{p}")]
-    docker("run", "-d", "--platform", PLATFORM, "--name", name, "--hostname", "tsm-box",
-           *capability_args(), *published, "-v", f"{volume}:/srv/ts", manager_image)
     try:
+        docker("run", "-d", "--platform", PLATFORM, "--name", name, "--hostname", "tsm-box",
+               *capability_args(), *published, "-v", f"{volume}:/srv/ts", manager_image)
         docker("cp", f"{DEMO}{os.sep}.", f"{name}:/opt/demo")
         wait_until(lambda: docker("exec", name, "pgrep", "-x", "sshd",
                                   check=False).returncode == 0, 60, 0.5, "sshd")
-        expected = {HELPER: repo_sha256("server", "helper", "tsm-provision"),
-                    GATE: repo_sha256("server", "helper", "tsm-ssh-gate"),
-                    AGENT: pins.AGENT_SHA256[AGENT_PLATFORM]}
-        out = docker("exec", name, "sha256sum", *expected).stdout.split()
-        installed = dict(zip(out[1::2], out[0::2], strict=True))
-        assert installed == expected, ("helper, gate ou agente da imagem diferem do "
-                                       "repositório: reconstrua com TSM_REBUILD_MANAGER_IMAGE=1")
+        check_image_files(name)
 
         def mapped(port: int) -> int:
             out = docker("port", name, f"{port}/tcp").stdout.strip().splitlines()[0]
             return int(out.rsplit(":", 1)[1])
 
-        keys = docker("exec", name, "sh", "-c", "cat /etc/ssh/ssh_host_*_key.pub").stdout
-        c = MgrContainer(name, volume, mapped(22), [k for k in keys.splitlines() if k.strip()],
+        c = MgrContainer(name, volume, mapped(22), host_keys_of(name),
                          api_port=mapped(RELAY_PORT),
                          pc_ports={n: mapped(pc_relay_port(n))
                                    for n in range(1, PC_RELAYS + 1)})

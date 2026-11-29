@@ -1,0 +1,616 @@
+#!/usr/bin/python3 -I
+"""tsm-entrypoint: subida do contêiner do TS Manager (executado como root, filho do tini).
+
+Uso:
+    tsm-entrypoint [run]    confere e prepara o estado, roda ``sshd -t`` e o ``migrate`` e
+                            supervisiona o sshd e o Manager
+    tsm-entrypoint prepare  só confere e prepara o estado (a config é opcional)
+
+Estado em /srv/ts (diretório do host montado no contêiner). Nada é corrigido em silêncio:
+o que falta é criado, o que existe com tipo, dono ou modo diferente é recusado. Tudo é
+conferido antes da primeira alteração, então uma recusa não deixa o estado pela metade.
+
+    /srv/ts                         root:root, sem escrita de grupo e outros (recusa)
+    manager/  projects/             tsm-manager:tsm-manager 0700 / 0755 (cria)
+    ssh/  etc/                      root:root 0755 (cria)
+    etc/manager.json                root:tsm-manager 0640 (obrigatória no run)
+    ssh/ssh_host_ed25519_key[.pub]  root:root 0600 / 0644; o par é gerado se os dois faltarem
+
+Cada componente é aberto sem seguir links (``O_NOFOLLOW``) a partir do descritor da raiz.
+A config do Manager define os projetos do helper: /etc/tsm/provision.json é gerado a partir
+do modelo da imagem e dos ``projects`` da config, que precisa ter o mesmo ``root`` e os
+mesmos grupos do modelo.
+
+Supervisão: o sshd (root) e o ``tsm-manager serve`` (como tsm-manager, com os grupos do
+sistema e ambiente reconstruído) rodam lado a lado; se um sair, o outro recebe SIGTERM (e
+SIGKILL depois do prazo) e o contêiner encerra com 1, para o systemd do host decidir o que
+fazer. SIGTERM ou SIGINT (``docker stop``, repassado pelo tini) é repassado aos dois, e a
+saída é 0.
+
+Códigos: 0 parada pedida, 1 estado recusado ou processo encerrado, 2 uso inválido.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+ROOT = "/srv/ts"
+CONFIG_NAME = "manager.json"
+CONFIG_PATH = f"{ROOT}/etc/{CONFIG_NAME}"
+PROVISION_TEMPLATE = "/usr/local/share/tsm/provision.json"
+PROVISION_DIR = "/etc/tsm"
+PROVISION_NAME = "provision.json"
+HOST_KEY = "ssh_host_ed25519_key"
+HOST_KEY_TMP = ".host-key.tmp"
+MANAGER_USER = "tsm-manager"
+MANAGER_BIN = "/opt/tsm-venv/bin/tsm-manager"
+SSHD = "/usr/sbin/sshd"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+PATH_ENV = "/usr/bin:/bin"
+SSHD_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+STOP_TIMEOUT_S = 20.0
+POLL_S = 0.1
+MAX_CONFIG_BYTES = 1024 * 1024
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+USAGE = "uso: tsm-entrypoint [run | prepare]\n"
+
+# (nome, usuário, grupo, modo) dos subdiretórios de /srv/ts
+DIRS = (
+    ("manager", MANAGER_USER, MANAGER_USER, 0o700),
+    ("projects", MANAGER_USER, MANAGER_USER, 0o755),
+    ("ssh", "root", "root", 0o755),
+    ("etc", "root", "root", 0o755),
+)
+CONFIG_MODE = 0o640
+PRIVATE_KEY_MODE = 0o600
+PUBLIC_KEY_MODE = 0o644
+PROVISION_MODE = 0o644
+PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+# Campos da config do Manager que precisam ser iguais aos do modelo do helper.
+SHARED_FIELDS = ("shared_group", "workspace_group")
+
+# O entrypoint só roda em Linux; os valores padrão existem só para os testes fora dele.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+SIGTERM = signal.SIGTERM
+SIGKILL = getattr(signal, "SIGKILL", 9)
+
+
+class Refused(Exception):
+    """Estado, config ou chave de host que impedem a subida."""
+
+
+@dataclass(frozen=True)
+class Stat:
+    kind: str  # dir | file | link | other
+    uid: int
+    gid: int
+    mode: int
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Usuário com que um processo roda (``None`` = root, sem troca)."""
+
+    uid: int
+    gid: int
+    groups: tuple[int, ...]
+    env: dict[str, str]
+
+
+# ---------------------------------------------------------------- sistema real
+
+
+class System:
+    """Operações reais; os testes usam um sistema falso com a mesma interface."""
+
+    def __init__(self) -> None:
+        self._children: dict[int, subprocess.Popen] = {}
+
+    @staticmethod
+    def _stat(s: os.stat_result) -> Stat:
+        import stat as st
+        kind = ("dir" if st.S_ISDIR(s.st_mode) else "file" if st.S_ISREG(s.st_mode)
+                else "link" if st.S_ISLNK(s.st_mode) else "other")
+        return Stat(kind, s.st_uid, s.st_gid, st.S_IMODE(s.st_mode))
+
+    def geteuid(self) -> int:
+        return os.geteuid()
+
+    def open_dir(self, path: str) -> int:
+        return os.open(path, os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+
+    def open_subdir(self, fd: int, name: str) -> int:
+        return os.open(name, os.O_RDONLY | _DIRECTORY | _NOFOLLOW, dir_fd=fd)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+    def fstat(self, fd: int) -> Stat:
+        return self._stat(os.fstat(fd))
+
+    def lstat_at(self, fd: int, name: str) -> Stat | None:
+        try:
+            return self._stat(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        except FileNotFoundError:
+            return None
+
+    def mkdir_at(self, fd: int, name: str, mode: int) -> None:
+        os.mkdir(name, mode, dir_fd=fd)
+
+    def rmdir_at(self, fd: int, name: str) -> None:
+        os.rmdir(name, dir_fd=fd)
+
+    def set_mode_owner_at(self, fd: int, name: str, mode: int, uid: int, gid: int) -> None:
+        """Modo antes do dono: depois do ``chown`` para outro usuário, o ``chmod`` exigiria
+        ``CAP_FOWNER``."""
+        f = os.open(name, os.O_RDONLY | _NOFOLLOW, dir_fd=fd)
+        try:
+            os.fchmod(f, mode)
+            os.fchown(f, uid, gid)
+        finally:
+            os.close(f)
+
+    def read_at(self, fd: int, name: str, limit: int) -> bytes:
+        f = os.open(name, os.O_RDONLY | _NOFOLLOW, dir_fd=fd)
+        try:
+            data = os.read(f, limit + 1)
+        finally:
+            os.close(f)
+        if len(data) > limit:
+            raise Refused(f"{name}: maior que {limit} bytes")
+        return data
+
+    def read_file(self, path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    def write_at(self, fd: int, name: str, data: bytes, mode: int) -> None:
+        """Arquivo novo de root (``O_EXCL``, sem seguir link)."""
+        f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, mode, dir_fd=fd)
+        try:
+            os.write(f, data)
+            os.fchmod(f, mode)
+            os.fchown(f, 0, 0)
+            os.fsync(f)
+        finally:
+            os.close(f)
+
+    def unlink_at(self, fd: int, name: str) -> None:
+        os.unlink(name, dir_fd=fd)
+
+    def rename_at(self, src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+        os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+
+    def getpwnam(self, name: str) -> tuple[int, int, str] | None:
+        import pwd
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            return None
+        return pw.pw_uid, pw.pw_gid, pw.pw_dir
+
+    def getgrnam(self, name: str) -> int | None:
+        import grp
+        try:
+            return grp.getgrnam(name).gr_gid
+        except KeyError:
+            return None
+
+    def getgrouplist(self, name: str, gid: int) -> tuple[int, ...]:
+        return tuple(os.getgrouplist(name, gid))
+
+    @staticmethod
+    def _identity_kwargs(identity: Identity | None) -> dict:
+        if identity is None:
+            return {"env": dict(SSHD_ENV)}
+        return {"env": dict(identity.env), "user": identity.uid, "group": identity.gid,
+                "extra_groups": list(identity.groups)}
+
+    def run(self, argv: list[str], identity: Identity | None = None, *,
+            capture: bool = False) -> tuple[int, bytes]:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if capture else None,
+                              close_fds=True, check=False, **self._identity_kwargs(identity))
+        return proc.returncode, proc.stdout or b""
+
+    def spawn(self, argv: list[str], identity: Identity | None = None) -> int:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, close_fds=True,
+                                **self._identity_kwargs(identity))
+        self._children[proc.pid] = proc
+        return proc.pid
+
+    def wait_child(self, block: bool) -> tuple[int, int] | None:
+        """Próximo filho encerrado: (pid, código de ``waitstatus_to_exitcode``)."""
+        pid, status = os.waitpid(-1, 0 if block else os.WNOHANG)
+        if pid == 0:
+            return None
+        proc = self._children.pop(pid, None)
+        code = os.waitstatus_to_exitcode(status)
+        if proc is not None:
+            proc.returncode = code
+        return pid, code
+
+    def kill(self, pid: int, sig: int) -> None:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def on_signals(self, handler: Callable[[int], None]) -> None:
+        for sig in (SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda signum, _frame: handler(signum))
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+# ---------------------------------------------------------------- estado
+
+
+def _say(out, line: str) -> None:
+    out.write(f"tsm-entrypoint: {line}\n")
+    out.flush()
+
+
+def _ids(sys_, user: str, group: str) -> tuple[int, int]:
+    pw = sys_.getpwnam(user)
+    gid = sys_.getgrnam(group)
+    if pw is None or gid is None:
+        raise Refused(f"usuário ou grupo ausente na imagem: {user}:{group}")
+    return pw[0], gid
+
+
+def _describe(st: Stat) -> str:
+    return f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}"
+
+
+def check_root(sys_) -> int:
+    """Descritor de /srv/ts, conferido: diretório real de root sem escrita alheia."""
+    try:
+        fd = sys_.open_dir(ROOT)
+    except OSError as exc:
+        raise Refused(f"{ROOT} ausente ou não é diretório real ({exc.strerror})") from exc
+    st = sys_.fstat(fd)
+    if st.uid != 0 or st.gid != 0 or st.mode & 0o022:
+        sys_.close(fd)
+        raise Refused(f"{ROOT}: esperado root:root sem escrita de grupo e outros, "
+                      f"encontrado {_describe(st)}")
+    return fd
+
+
+def check_dirs(sys_, root_fd: int) -> list[str]:
+    """Confere os subdiretórios existentes; devolve os ausentes (criados depois)."""
+    missing = []
+    for name, user, group, mode in DIRS:
+        uid, gid = _ids(sys_, user, group)
+        st = sys_.lstat_at(root_fd, name)
+        if st is None:
+            missing.append(name)
+        elif st != Stat("dir", uid, gid, mode):
+            raise Refused(f"{ROOT}/{name}: esperado dir {user}:{group} ({uid}:{gid}) "
+                          f"{mode:04o}, encontrado {_describe(st)}")
+    return missing
+
+
+def create_dirs(sys_, root_fd: int, names: list[str], out) -> None:
+    for name, user, group, mode in DIRS:
+        if name in names:
+            uid, gid = _ids(sys_, user, group)
+            sys_.mkdir_at(root_fd, name, 0o700)
+            sys_.set_mode_owner_at(root_fd, name, mode, uid, gid)
+            _say(out, f"criado {ROOT}/{name} ({user}:{group} {mode:04o})")
+
+
+def _public_key_fields(data: bytes, where: str) -> tuple[str, str]:
+    fields = data.decode("ascii", "replace").split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise Refused(f"{where}: esperada uma chave ssh-ed25519")
+    return fields[0], fields[1]
+
+
+def check_host_key(sys_, root_fd: int) -> bool:
+    """Confere o par de chaves de host; devolve se ele precisa ser gerado (os dois ausentes)."""
+    path = f"{ROOT}/ssh/{HOST_KEY}"
+    ssh_fd = sys_.open_subdir(root_fd, "ssh")
+    try:
+        priv = sys_.lstat_at(ssh_fd, HOST_KEY)
+        pub = sys_.lstat_at(ssh_fd, HOST_KEY + ".pub")
+        if priv is None and pub is None:
+            if sys_.lstat_at(ssh_fd, HOST_KEY_TMP) is not None:
+                raise Refused(f"{ROOT}/ssh/{HOST_KEY_TMP} restou de uma geração "
+                              "interrompida: remova-o e suba de novo")
+            return True
+        if priv is None or pub is None:
+            raise Refused(f"chave de host incompleta: falta {path}"
+                          + ("" if priv is None else ".pub"))
+        for st, mode, name in ((priv, PRIVATE_KEY_MODE, path),
+                               (pub, PUBLIC_KEY_MODE, path + ".pub")):
+            if st != Stat("file", 0, 0, mode):
+                raise Refused(f"{name}: esperado file 0:0 {mode:04o}, "
+                              f"encontrado {_describe(st)}")
+        stored = _public_key_fields(sys_.read_at(ssh_fd, HOST_KEY + ".pub", 4096),
+                                    path + ".pub")
+    finally:
+        sys_.close(ssh_fd)
+    code, derived = sys_.run([SSH_KEYGEN, "-y", "-f", path], capture=True)
+    if code != 0:
+        raise Refused(f"{path}: ssh-keygen não leu a chave privada (código {code})")
+    if _public_key_fields(derived, path) != stored:
+        raise Refused(f"{path}.pub não corresponde à chave privada")
+    return False
+
+
+def generate_host_key(sys_, root_fd: int, out) -> None:
+    """Par novo num temporário em ssh/, renomeado com a pública antes da privada (chave
+    privada presente implica o par completo)."""
+    ssh_fd = sys_.open_subdir(root_fd, "ssh")
+    try:
+        sys_.mkdir_at(ssh_fd, HOST_KEY_TMP, 0o700)
+        tmp_fd = sys_.open_subdir(ssh_fd, HOST_KEY_TMP)
+        try:
+            code, _ = sys_.run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f",
+                                f"{ROOT}/ssh/{HOST_KEY_TMP}/{HOST_KEY}"], capture=True)
+            if code != 0:
+                for name in (HOST_KEY, HOST_KEY + ".pub"):
+                    if sys_.lstat_at(tmp_fd, name) is not None:
+                        sys_.unlink_at(tmp_fd, name)
+            else:
+                sys_.set_mode_owner_at(tmp_fd, HOST_KEY, PRIVATE_KEY_MODE, 0, 0)
+                sys_.set_mode_owner_at(tmp_fd, HOST_KEY + ".pub", PUBLIC_KEY_MODE, 0, 0)
+                sys_.rename_at(tmp_fd, HOST_KEY + ".pub", ssh_fd, HOST_KEY + ".pub")
+                sys_.rename_at(tmp_fd, HOST_KEY, ssh_fd, HOST_KEY)
+        finally:
+            sys_.close(tmp_fd)
+        sys_.rmdir_at(ssh_fd, HOST_KEY_TMP)
+    finally:
+        sys_.close(ssh_fd)
+    if code != 0:
+        raise Refused(f"ssh-keygen falhou ao gerar a chave de host (código {code})")
+    code, fp = sys_.run([SSH_KEYGEN, "-l", "-f", f"{ROOT}/ssh/{HOST_KEY}.pub"], capture=True)
+    fields = fp.decode("ascii", "replace").split()
+    detail = fields[1] if code == 0 and len(fields) > 1 else "impressão digital indisponível"
+    _say(out, f"chave de host gerada em {ROOT}/ssh ({detail})")
+
+
+def load_template(sys_) -> dict:
+    try:
+        template = json.loads(sys_.read_file(PROVISION_TEMPLATE))
+    except (OSError, ValueError) as exc:
+        raise Refused(f"modelo do helper ilegível: {PROVISION_TEMPLATE}") from exc
+    if not isinstance(template, dict) or "projects" in template or any(
+            not isinstance(template.get(k), str) for k in ("root", *SHARED_FIELDS)):
+        raise Refused(f"modelo do helper inválido: {PROVISION_TEMPLATE}")
+    return template
+
+
+def read_config(sys_, root_fd: int, *, required: bool, etc_exists: bool) -> dict | None:
+    """Config do Manager com dono e modo conferidos, ou ``None`` se ausente e opcional."""
+    absent = Refused(f"config ausente: {CONFIG_PATH} (modelo em deploy/server/manager.json)")
+    if not etc_exists:
+        if required:
+            raise absent
+        return None
+    etc_fd = sys_.open_subdir(root_fd, "etc")
+    try:
+        st = sys_.lstat_at(etc_fd, CONFIG_NAME)
+        if st is None:
+            if required:
+                raise absent
+            return None
+        gid = sys_.getgrnam(MANAGER_USER)
+        if gid is None:
+            raise Refused(f"grupo ausente na imagem: {MANAGER_USER}")
+        if st != Stat("file", 0, gid, CONFIG_MODE):
+            raise Refused(f"{CONFIG_PATH}: esperado file root:{MANAGER_USER} (0:{gid}) "
+                          f"{CONFIG_MODE:04o}, encontrado {_describe(st)}")
+        raw = sys_.read_at(etc_fd, CONFIG_NAME, MAX_CONFIG_BYTES)
+    finally:
+        sys_.close(etc_fd)
+    try:
+        cfg = json.loads(raw)
+    except ValueError as exc:
+        raise Refused(f"{CONFIG_PATH}: JSON inválido") from exc
+    if not isinstance(cfg, dict):
+        raise Refused(f"{CONFIG_PATH}: esperado objeto JSON")
+    return cfg
+
+
+def provision_for(cfg: dict, template: dict) -> bytes:
+    """Config do helper: o modelo da imagem com os projetos da config do Manager."""
+    if cfg.get("root") != template["root"]:
+        raise Refused(f"{CONFIG_PATH}: root deve ser {template['root']}")
+    for key in SHARED_FIELDS:
+        if cfg.get(key) != template[key]:
+            raise Refused(f"{CONFIG_PATH}: {key} deve ser {template[key]}")
+    projects = cfg.get("projects")
+    if not isinstance(projects, list) or not projects:
+        raise Refused(f"{CONFIG_PATH}: projects deve ser uma lista não vazia")
+    ids = []
+    for p in projects:
+        pid = p.get("id") if isinstance(p, dict) else None
+        if not isinstance(pid, str) or not PROJECT_RE.match(pid) or pid in ids:
+            raise Refused(f"{CONFIG_PATH}: id de projeto inválido ou repetido: {pid!r}")
+        ids.append(pid)
+    return (json.dumps({**template, "projects": ids}, indent=2) + "\n").encode()
+
+
+def install_provision(sys_, data: bytes) -> None:
+    """Grava /etc/tsm/provision.json por temporário + rename (root:root 0644)."""
+    fd = sys_.open_dir(PROVISION_DIR)
+    tmp = f".{PROVISION_NAME}.tmp"
+    try:
+        if sys_.lstat_at(fd, tmp) is not None:
+            sys_.unlink_at(fd, tmp)
+        sys_.write_at(fd, tmp, data, PROVISION_MODE)
+        sys_.rename_at(fd, tmp, fd, PROVISION_NAME)
+    finally:
+        sys_.close(fd)
+
+
+def prepare(sys_, out, *, require_config: bool) -> bool:
+    """Confere e prepara o estado; devolve se há config. Tudo é conferido antes de qualquer
+    alteração: uma recusa (``Refused``) não deixa o estado pela metade."""
+    if sys_.geteuid() != 0:
+        raise Refused("precisa rodar como root")
+    template = load_template(sys_)
+    root_fd = check_root(sys_)
+    try:
+        missing = check_dirs(sys_, root_fd)
+        new_key = "ssh" in missing or check_host_key(sys_, root_fd)
+        cfg = read_config(sys_, root_fd, required=require_config,
+                          etc_exists="etc" not in missing)
+        provision = provision_for(cfg, template) if cfg is not None else None
+        create_dirs(sys_, root_fd, missing, out)
+        if new_key:
+            generate_host_key(sys_, root_fd, out)
+    finally:
+        sys_.close(root_fd)
+    if provision is None:
+        return False
+    install_provision(sys_, provision)
+    return True
+
+
+# ---------------------------------------------------------------- processos
+
+
+def manager_identity(sys_) -> Identity:
+    pw = sys_.getpwnam(MANAGER_USER)
+    if pw is None:
+        raise Refused(f"usuário ausente na imagem: {MANAGER_USER}")
+    uid, gid, home = pw
+    env = {"HOME": home, "USER": MANAGER_USER, "LOGNAME": MANAGER_USER, "PATH": PATH_ENV,
+           "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1"}
+    return Identity(uid, gid, sys_.getgrouplist(MANAGER_USER, gid), env)
+
+
+def _exit_text(code: int) -> str:
+    return f"sinal {-code}" if code < 0 else f"código {code}"
+
+
+class Supervisor:
+    def __init__(self, sys_, out, *, timeout_s: float = STOP_TIMEOUT_S) -> None:
+        self.sys = sys_
+        self.out = out
+        self.timeout_s = timeout_s
+        self.pids: dict[int, str] = {}
+        self.deadline: float | None = None
+        self.requested = False
+        self.failed = False
+        self.killed = False
+
+    def _stop_all(self) -> None:
+        if self.deadline is None:
+            self.deadline = self.sys.monotonic() + self.timeout_s
+        for pid in self.pids:
+            self.sys.kill(pid, SIGTERM)
+
+    def on_signal(self, signum: int) -> None:
+        if self.deadline is None:
+            _say(self.out, f"sinal {signum} recebido; encerrando")
+            self.requested = True
+        self._stop_all()
+
+    def _fail(self, line: str) -> None:
+        _say(self.out, line)
+        self.failed = True
+        self._stop_all()
+
+    def run(self, children: list[tuple[str, list[str], Identity | None]]) -> int:
+        """Sobe os filhos e espera; 0 só se a parada foi pedida e nenhum saiu antes."""
+        self.sys.on_signals(self.on_signal)
+        for name, argv, identity in children:
+            try:
+                self.pids[self.sys.spawn(argv, identity)] = name
+            except OSError as exc:
+                self._fail(f"{name} não iniciou ({exc.strerror}); encerrando")
+                break
+        else:
+            _say(self.out, "sshd e Manager em execução")
+        while self.pids:
+            got = self.sys.wait_child(block=self.deadline is None)
+            if got is None:
+                if not self.killed and self.sys.monotonic() >= self.deadline:
+                    for pid, name in self.pids.items():
+                        _say(self.out, f"{name} não encerrou em {self.timeout_s:g} s; SIGKILL")
+                        self.sys.kill(pid, SIGKILL)
+                    self.killed = True
+                self.sys.sleep(POLL_S)
+                continue
+            pid, code = got
+            name = self.pids.pop(pid, None)
+            if name is None:
+                continue
+            if self.deadline is None:
+                self._fail(f"{name} saiu ({_exit_text(code)}); encerrando")
+            else:
+                _say(self.out, f"{name} encerrado ({_exit_text(code)})")
+        return EXIT_OK if self.requested and not self.failed else EXIT_FAIL
+
+
+def _system_error(exc: OSError) -> str:
+    where = f" ({exc.filename})" if exc.filename else ""
+    return f"falha do sistema: {exc.strerror or exc}{where}"
+
+
+def run(sys_, out) -> int:
+    try:
+        prepare(sys_, out, require_config=True)
+        identity = manager_identity(sys_)
+    except Refused as exc:
+        _say(out, f"estado recusado: {exc}")
+        return EXIT_FAIL
+    except OSError as exc:
+        _say(out, f"estado não preparado: {_system_error(exc)}")
+        return EXIT_FAIL
+    try:
+        code, _ = sys_.run([SSHD, "-t"])
+        if code != 0:
+            _say(out, f"sshd -t recusou a configuração (código {code})")
+            return EXIT_FAIL
+        code, _ = sys_.run([MANAGER_BIN, "migrate", "--config", CONFIG_PATH], identity)
+    except OSError as exc:
+        _say(out, f"verificação antes da subida não executou: {_system_error(exc)}")
+        return EXIT_FAIL
+    if code != 0:
+        _say(out, f"migrate falhou (código {code}); o Manager não sobe")
+        return EXIT_FAIL
+    return Supervisor(sys_, out).run([
+        ("sshd", [SSHD, "-D", "-e"], None),
+        ("manager", [MANAGER_BIN, "serve", "--config", CONFIG_PATH], identity),
+    ])
+
+
+def main(argv: list[str], sys_, out) -> int:
+    if argv in ([], ["run"]):
+        return run(sys_, out)
+    if argv == ["prepare"]:
+        try:
+            has_config = prepare(sys_, out, require_config=False)
+        except Refused as exc:
+            _say(out, f"estado recusado: {exc}")
+            return EXIT_FAIL
+        except OSError as exc:
+            _say(out, f"estado não preparado: {_system_error(exc)}")
+            return EXIT_FAIL
+        _say(out, "estado conferido" + ("" if has_config else " (sem config do Manager)"))
+        return EXIT_OK
+    out.write(USAGE)
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], System(), sys.stderr))

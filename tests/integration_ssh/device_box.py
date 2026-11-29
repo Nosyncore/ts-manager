@@ -28,11 +28,18 @@ from typing import Any
 
 from tests.identity.conftest import Pc
 from tests.integration.conftest import wait_until
-from tests.integration_ssh.conftest import API_PORT, VENV, MgrContainer, docker
+from tests.integration_ssh.conftest import (
+    API_PORT,
+    ENTRYPOINT,
+    SERVER_CONTEXT,
+    VENV,
+    MgrContainer,
+    docker,
+)
 from tsm_client.adapters.mutagen import MutagenAdapter, SubprocessRunner, mutagen_env
 from tsm_client.home import Home
 
-CONFIG = "/etc/tsm/manager.json"
+CONFIG = "/srv/ts/etc/manager.json"
 DATABASE = "/srv/ts/manager/manager.db"
 SERVE_LOG = "/tmp/tsm-serve.log"
 REMOTE_PROJECT = "/srv/ts/projects/demo"
@@ -62,20 +69,17 @@ class BoxManager:
     # ------------------------------------------------------------ config e CLI
 
     def config(self, **provisioner: Any) -> dict[str, Any]:
-        return {
-            "version": 2, "root": "/srv/ts", "shared_group": "tsm-readers",
-            "workspace_group": "tsm-ws",
-            "provisioner": {"mode": "sudo", "helper": "/usr/local/libexec/tsm-provision",
-                            **provisioner},
-            "ssh": {"host": "127.0.0.1", "port": self.c.port,
-                    "host_key_files": ["/etc/ssh/ssh_host_ed25519_key.pub"],
-                    "devices_group": "tsm-devices"},
-            "projects": [{"id": "demo"}],
-        }
+        """O modelo de produção (``deploy/server/manager.json``) com o endereço SSH do teste."""
+        data = json.loads((SERVER_CONTEXT / "manager.json").read_text("utf-8"))
+        data["provisioner"].update(provisioner)
+        data["ssh"].update({"host": "127.0.0.1", "port": self.c.port})
+        return data
 
     def install_config(self, data: dict[str, Any]) -> None:
-        self.c.sh(f"cat > {CONFIG} && chown root:tsm-manager {CONFIG} && chmod 0640 {CONFIG}",
-                  input=json.dumps(data))
+        """Grava a config como o operador e confere o estado como numa subida do contêiner
+        (o entrypoint gera o ``provision.json`` do helper a partir dela)."""
+        self.c.sh(f"cat > {CONFIG} && chown root:tsm-manager {CONFIG} && chmod 0640 {CONFIG} "
+                  f"&& {ENTRYPOINT} prepare", input=json.dumps(data))
 
     def cli(self, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
         cmd = " ".join(shlex.quote(a) for a in (f"{VENV}/tsm-manager", *args, "--config",

@@ -77,7 +77,9 @@ def box(mgr_container: MgrContainer) -> Iterator[Box]:
     c = mgr_container
     # o helper vem da imagem (root:root 0755, mesmo conteúdo do repositório)
     assert c.sh(f"stat -c '%U:%G %a' {HELPER}").stdout.strip() == "root:root 755"
-    image_config = c.sh("cat /etc/tsm/provision.json").stdout
+    # gerado pelo entrypoint a partir da config do Manager; ausente se não houver config
+    had_config = c.sh("test -e /etc/tsm/provision.json", check=False).returncode == 0
+    image_config = c.sh("cat /etc/tsm/provision.json").stdout if had_config else None
     c.sh(f"""set -e
 {_CLEAN}
 install -d -o root -g root -m 0755 {ROOT} {ROOT}/projects {KEYS_DIR}
@@ -90,7 +92,10 @@ install -d -o tsm-manager -g tsm-manager -m 0711 {WS}
     finally:
         c.sh(_CLEAN)
         c.sh(f"install -d -o root -g root -m 0755 {KEYS_DIR}")
-        c.sh("cat > /etc/tsm/provision.json", input=image_config)
+        if image_config is None:
+            c.sh("rm -f /etc/tsm/provision.json")
+        else:
+            c.sh("cat > /etc/tsm/provision.json", input=image_config)
 
 
 def test_helper_header_and_runtime(box):

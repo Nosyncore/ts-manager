@@ -55,7 +55,7 @@ pytestmark = [pytest.mark.ssh, pytest.mark.timeout(1800)]
 SPELLS = "data/scripts/spells.lua"
 CREATURES = "data/scripts/creatures.lua"
 DEMO = REPO_ROOT / "examples" / "demo-project"
-CONFIG = "/etc/tsm/manager.json"
+CONFIG = "/srv/ts/etc/manager.json"
 
 
 def manager_config() -> dict:

@@ -1,6 +1,8 @@
-# sshd do contêiner do Manager (referência para o bloco das contas de dispositivo na VM).
+# sshd do contêiner do servidor: só as contas de dispositivo (tsm-d-*).
 Port 22
-HostKey /etc/ssh/ssh_host_ed25519_key
+# Chave de host no estado: gerada pelo tsm-entrypoint na primeira subida e preservada
+# ao recriar o contêiner ou trocar a imagem.
+HostKey /srv/ts/ssh/ssh_host_ed25519_key
 LogLevel VERBOSE
 
 PermitRootLogin no
