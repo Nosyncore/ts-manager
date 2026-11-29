@@ -1,0 +1,13 @@
+# Dispara tsm-backup.service uma vez por dia; Persistent=true roda o backup perdido
+# quando a VM estava desligada no horário.
+[Unit]
+Description=Backup diário do TS Manager
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=30min
+Persistent=true
+Unit=tsm-backup.service
+
+[Install]
+WantedBy=timers.target

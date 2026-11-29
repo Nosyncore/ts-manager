@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tsm_client.adapters.mutagen import MutagenAdapter, SessionState, pins
+from tsm_client.adapters.mutagen.models import Status
 from tsm_client.adapters.mutagen.runner import tool_version
 from tsm_client.config import Config, ConfigError, verify_project_folder
 from tsm_client.errors import RefusedError
@@ -60,6 +61,14 @@ class DoctorReport:
     @property
     def ok(self) -> bool:
         return all(ok for _, _, ok in self.lines)
+
+
+def upload_root_emptied(s: SessionState) -> bool:
+    """Upload parado porque o workspace (beta) ficou vazio. Em ``one-way-replica`` o Mutagen
+    nunca escreve na pasta local (alpha), e o workspace é um espelho derivado dela: o
+    ``reset`` só faz a pasta local ser copiada de novo."""
+    return (s.labels.get(LABEL_ROLE) == Role.UPLOAD.value
+            and s.status is Status.HALTED_ON_ROOT_EMPTIED)
 
 
 def resolve_executable(cfg: Config, cwd: Path | None = None) -> Path:
@@ -196,7 +205,11 @@ class TransportService:
                 "retomar; para retomar mesmo assim use --confirm-halted"
             )
         targets = [s for s in sessions if s.paused or s.status.halted]
-        self.adapter.resume([s.identifier for s in targets])
+        # o resume não tira o upload de halted-on-root-emptied (o workspace no servidor ficou
+        # vazio, por exemplo depois de uma restauração do Manager): só o reset
+        emptied = [s for s in targets if upload_root_emptied(s)]
+        self.adapter.reset([s.identifier for s in emptied])
+        self.adapter.resume([s.identifier for s in targets if s not in emptied])
         return targets
 
     def teardown(self, *, stop_daemon: bool = False) -> list[SessionState]:

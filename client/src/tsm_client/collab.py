@@ -44,6 +44,7 @@ from tsm_client.pulling import (
     read_cache,
     wait_cache,
 )
+from tsm_client.adapters.mutagen.models import Status
 from tsm_client.service import RefusedError, TransportService
 from tsm_client.sessions import Binding, Role
 from tsm_client.state import BindingState, StateError, StateStore, now_iso
@@ -69,6 +70,7 @@ class PullReport:
     skipped: list[str] = field(default_factory=list)
     record: str | None = None
     warning: str | None = None
+    local_changes: int = 0  # older: mudanças locais em relação à nova base
 
 
 class CollabService:
@@ -83,6 +85,7 @@ class CollabService:
         self.git = git
         self.state = state
         self.faults = faults or {}
+        self.notices: list[str] = []
 
     # ================================================================ utilitários
 
@@ -125,6 +128,14 @@ class CollabService:
             raise RefusedError(f"sessão de {role.value} ausente: rode 'tsm up'")
         if s.paused:
             raise RefusedError(f"sessão de {role.value} pausada: rode 'tsm resume'")
+        emptied = (role is Role.UPLOAD
+                   and s.status.value == Status.HALTED_ON_ROOT_EMPTIED.value)
+        if emptied and _has_files(self._local_root(b)):
+            self.transport.adapter.reset([s.identifier])
+            self.notices.append(
+                f"o workspace no servidor estava vazio (restauração do Manager?): a sessão "
+                f"{s.name or s.identifier} recomeçou a partir da pasta local")
+            return
         if s.status.halted:
             raise RefusedError(f"sessão de {role.value} parada por salvaguarda "
                                f"({s.status.value}); verifique as pastas")
@@ -197,8 +208,10 @@ class CollabService:
         return {"revision": info.revision, "commit": info.commit, "files": len(theirs),
                 "sessions": [(r.spec.name, r.action) for r in results]}
 
-    def _wait_cache(self, b: Binding, wait: float, *, min_revision: int):
-        """Espera o cache conferir com ``revision.json`` numa revisão >= ``min_revision``."""
+    def _wait_cache(self, b: Binding, wait: float, *, min_revision: int,
+                    commit: str | None = None):
+        """Espera o cache conferir com ``revision.json`` numa revisão >= ``min_revision``
+        (e no ``commit`` pedido, se houver)."""
         matcher = IgnoreMatcher(ignore_patterns(b.rules))
         cache = self._cache_root(b)
 
@@ -208,7 +221,7 @@ class CollabService:
         def accept(info) -> bool:
             if info.project_id != b.project_id:
                 raise RefusedError(f"o cache é do projeto {info.project_id}, não {b.project_id}")
-            return info.revision >= min_revision
+            return info.revision >= min_revision and (commit is None or info.commit == commit)
 
         def poll() -> None:
             with contextlib.suppress(Exception):
@@ -330,7 +343,7 @@ class CollabService:
 
     def pull(self, *, dry_run: bool = False, wait: float = 60.0,
              resolutions: dict[str, str] | None = None, confirm_deletions: bool = False,
-             binding_id: str | None = None) -> PullReport:
+             binding_id: str | None = None, accept_older: bool = False) -> PullReport:
         b = self.binding(binding_id)
         root = self._local_root(b)
         with self.state.locked():
@@ -347,6 +360,20 @@ class CollabService:
                     head = resp.body.get("head")
             except ManagerUnavailable:
                 warning = "Manager inacessível: usando a revisão verificada do cache"
+            behind = head is not None and head["revision"] < st.base_revision
+            if accept_older and not behind:
+                where = f"r{head['revision']}" if head else "inacessível"
+                raise RefusedError(f"--accept-older só vale com o Manager atrás da base local "
+                                   f"(Manager {where}, base r{st.base_revision})")
+            if behind and not accept_older:
+                raise RefusedError(
+                    f"o Manager está em r{head['revision']} e a base local em "
+                    f"r{st.base_revision} (restauração de um backup?). 'tsm pull "
+                    f"--accept-older' leva a base para r{head['revision']} sem mexer na pasta "
+                    "local; o que faltar no Manager aparece como mudança local e volta com "
+                    "'tsm publish'")
+            if behind:
+                return self._accept_older(b, st, head, wait, dry_run)
             info = self._wait_for_pull(b, wait, st.base_revision, head)
             if head and info.revision < head["revision"]:
                 warning = (f"o cache está em r{info.revision}; o Manager já está em "
@@ -410,6 +437,27 @@ class CollabService:
             self.state.save(st)
             return PullReport("updated", info.revision, plan, [], str(rec_path), warning)
 
+    def _accept_older(self, b: Binding, st: BindingState, head: dict[str, Any], wait: float,
+                      dry_run: bool) -> PullReport:
+        """Base levada para o head do Manager, mais antigo que ela; a pasta local fica como
+        está e o que difere passa a ser mudança local."""
+        info = self._wait_cache(b, wait, min_revision=head["revision"], commit=head["commit"])
+        theirs = filter_manifest(info.files, b.rules)
+        ours = local_manifest(self._local_root(b), b.rules)
+        pending = len(diff(theirs, ours))
+        report = PullReport("dry_run" if dry_run else "older", info.revision, PullPlan(),
+                            local_changes=pending)
+        if dry_run:
+            return report
+        record = {"from": st.base_commit, "to": info.commit, "revision": info.revision,
+                  "at": now_iso(), "ops": [], "skipped": [], "accept_older": True}
+        report.record = str(self.state.record_pull(b.id, record))
+        self.state.put_manifest(info.commit, theirs)
+        st.base_commit = info.commit
+        st.base_revision = info.revision
+        self.state.save(st)
+        return report
+
     def _wait_for_pull(self, b: Binding, wait: float, min_revision: int,
                        head: dict[str, Any] | None):
         target = max(min_revision, head["revision"]) if head else min_revision
@@ -467,3 +515,8 @@ class CollabService:
         except ManagerUnavailable:
             info["head"] = None
         return info
+
+
+def _has_files(root: Path) -> bool:
+    """A pasta local tem ao menos um arquivo (o reset não esvazia o workspace por engano)."""
+    return any(p.is_file() for p in root.rglob("*")) if root.is_dir() else False

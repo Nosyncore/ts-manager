@@ -29,6 +29,7 @@ class FakeCollab:
         self.pull_result = PullReport("updated", 3, PullPlan([PullOp("a", WRITE, "1", "1",
                                                                      "2")]))
         self.raise_on = {}
+        self.notices = []
 
     def _maybe_raise(self, name):
         if name in self.raise_on:
@@ -122,3 +123,14 @@ def test_history_and_rollback(env):
     code, _, err = call("rollback", "r1", "--confirm")
     assert code == EXIT_REFUSED and "admin" in err
     assert call("rollback", "xx", "--confirm")[0] == EXIT_CONFIG
+
+
+def test_pull_accept_older_and_notices(env):
+    fake, call = env
+    fake.pull_result = PullReport("older", 1, PullPlan(), local_changes=2)
+    fake.notices = ["sessão recomeçou"]
+    code, out, err = call("pull", "--accept-older")
+    assert code == 0
+    assert "base levada para r1" in out and "2 mudança(s) local(is)" in out
+    assert "tsm: aviso: sessão recomeçou" in err
+    assert fake.calls[-1][1]["accept_older"] is True

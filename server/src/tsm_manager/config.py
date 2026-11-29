@@ -267,7 +267,13 @@ def load_manager_config(path: str | os.PathLike[str]) -> ManagerConfig:
         raise ManagerConfigError(f"config não encontrada: {cfg_path}") from exc
     except json.JSONDecodeError as exc:
         raise ManagerConfigError(f"{cfg_path}: JSON inválido: {exc}") from exc
+    return parse_manager_config(cfg_path, data)
 
+
+def parse_manager_config(path: str | os.PathLike[str], data: Any) -> ManagerConfig:
+    """Confere ``data`` como se fosse o conteúdo da config em ``path`` (que pode não existir
+    ainda): ``root`` relativo é resolvido a partir do diretório de ``path``."""
+    cfg_path = Path(path).resolve()
     version = data.get("version") if isinstance(data, dict) else None
     if version == 1 and not isinstance(version, bool):
         raise ManagerConfigError(V1_MIGRATION)

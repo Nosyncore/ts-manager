@@ -1,7 +1,8 @@
 """CLI ``tsm-manager`` (no servidor).
 
 Comandos: ``migrate``, ``init-project``, ``serve``, ``recover``, ``reconcile``, ``verify``,
-``tls`` (``init``, ``renew``, ``status``: CA privada e certificado do servidor) e os de
+``tls`` (``init``, ``renew``, ``status``: CA privada e certificado do servidor), ``backup``
+e ``restore`` (estado do Manager num arquivo ``tar`` com manifesto; ver ``backup``) e os de
 identidade (``bootstrap-admin``, ``invites``, ``requests``, ``users``, ``devices``; ver
 ``cli_identity``).
 
@@ -14,7 +15,11 @@ banco ausente ou desatualizado: o banco é criado e atualizado só pelo ``migrat
 Códigos de saída: 0 sucesso; 1 falha ou recusa; 2 config/uso inválido; 3 concluído com
 pendências (``verify`` com problemas, ``reconcile`` com dispositivo recusado, operação de
 provisionamento pendente, ``migrate --status`` com banco ausente ou migrations pendentes,
-``tls`` com arquivo existente ou problema no certificado).
+``tls`` com arquivo existente ou problema no certificado). ``backup`` e ``restore``: 1 falha
+de E/S, 2 uso (fora de root em POSIX), 3 recusa (projeto ocupado, espaço insuficiente,
+arquivo que não confere, destino não vazio).
+
+``restore`` não lê a config de ``--config``: ela é o destino da config guardada no arquivo.
 """
 
 from __future__ import annotations
@@ -78,6 +83,17 @@ def build_parser() -> argparse.ArgumentParser:
             tp.add_argument("--ip", action="append", default=[], help="IP no SAN (repetível)")
             tp.add_argument("--dns", action="append", default=[],
                             help="nome no SAN (repetível)")
+    bk = sub.add_parser("backup", help="estado do Manager num arquivo em <root>/backups (root)")
+    _with_config(bk)
+    bk.add_argument("--with-workspaces", action="store_true",
+                    help="inclui os workspaces dos dispositivos (o Mutagen os repõe)")
+    bk.add_argument("--keep", type=int, default=None,
+                    help="depois do backup, mantém só os N mais recentes")
+    rs = sub.add_parser("restore", help="restaura um backup num <root> vazio (root)")
+    rs.add_argument("archive", help="arquivo tsm-backup-*.tar (com o .sha256 ao lado)")
+    rs.add_argument("--config", "-c", required=True,
+                    help="onde gravar a config do backup (não pode existir)")
+    rs.add_argument("--check", action="store_true", help="só confere, sem gravar")
     cli_identity.add_commands(sub, _with_config)
     return p
 
@@ -85,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
 def run(argv: Sequence[str], out: TextIO | None = None, err: TextIO | None = None) -> int:
     out, err = out or sys.stdout, err or sys.stderr
     args = build_parser().parse_args(list(argv))
+    if args.command == "restore":
+        return _restore(args, out, err)
     try:
         cfg = load_manager_config(args.config)
     except ManagerConfigError as exc:
@@ -94,6 +112,8 @@ def run(argv: Sequence[str], out: TextIO | None = None, err: TextIO | None = Non
         return _migrate(cfg, args.status, out, err)
     if args.command == "tls":
         return _tls(cfg, args, out, err)
+    if args.command == "backup":
+        return _backup(cfg, args, out, err)
     listen = None
     if args.command == "serve":
         from tsm_manager.serving import ListenError, load_tls, resolve_listen
@@ -233,6 +253,59 @@ def _tls(cfg: ManagerConfig, args: argparse.Namespace, out: TextIO, err: TextIO)
         return EXIT_FAIL
     out.write(f"servidor: {issued.san.describe()}, válido até {issued.not_after}\n")
     out.write(f"CA fingerprint: {issued.ca_fingerprint}\n")
+    return EXIT_OK
+
+
+def _backup(cfg: ManagerConfig, args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from tsm_manager import backup
+
+    try:
+        rep = backup.backup(cfg, with_workspaces=args.with_workspaces, keep=args.keep)
+    except backup.BackupError as exc:
+        err.write(f"tsm-manager: backup: {exc}\n")
+        return exc.code
+    except OSError as exc:
+        err.write(f"tsm-manager: backup falhou: {exc}\n")
+        return EXIT_FAIL
+    out.write(f"backup: {rep.path}\n"
+              f"tamanho: {rep.size} bytes; entradas: {rep.entries}; workspaces: "
+              f"{'sim' if rep.with_workspaces else 'não'}\n"
+              f"sha256: {rep.sha256}\n"
+              f"tempo com os projetos travados: {rep.lock_s:.1f} s; total: {rep.total_s:.1f} s\n")
+    for name in rep.removed:
+        out.write(f"removido (retenção): {name}\n")
+    return EXIT_OK
+
+
+def _restore(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from tsm_manager import backup
+
+    try:
+        rep = backup.restore(args.archive, args.config, check_only=args.check)
+    except backup.BackupError as exc:
+        err.write(f"tsm-manager: restore: {exc}\n")
+        return exc.code
+    except OSError as exc:
+        err.write(f"tsm-manager: restore falhou: {exc}\n")
+        return EXIT_FAIL
+    m = rep.manifest
+    out.write(f"arquivo conferido: {Path(args.archive).name} (criado em {m.created_at}, "
+              f"server_id {m.server_id}, esquema {m.schema}, {len(m.entries)} entradas, "
+              f"workspaces: {'sim' if m.with_workspaces else 'não'})\n")
+    if not rep.restored:
+        out.write(f"destino: {rep.root} (vazio) e {rep.config}; nada gravado (--check)\n")
+        return EXIT_OK
+    pending = rep.latest_schema - m.schema
+    out.write(f"restaurado em {rep.root}; config em {rep.config}\n"
+              f"esquema: versão {m.schema} de {rep.latest_schema}"
+              + (f" ({pending} migration(s) pendente(s): o migrate da subida aplica)"
+                 if pending else "") + "\n"
+              "próximos passos:\n"
+              "  - subir o serviço: o entrypoint roda migrate e reconcile (contas SSH a partir "
+              "do banco)\n"
+              "  - antes de um 'tls renew', trazer tls/ca/ca.key da cópia do operador\n"
+              "  - com outro IP: 'tsm-manager tls renew --ip <IP>', ssh.host na config e a URL "
+              "nos Clients\n")
     return EXIT_OK
 
 

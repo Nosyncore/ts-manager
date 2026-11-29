@@ -51,7 +51,12 @@ from tsm_client.login import IdentityPending, IdentityRefused, ManagerRefused
 from tsm_client.paths import PathError
 from tsm_client.pulling import CONFLICT, CacheNotReady, PlanError
 from tsm_client.rules import RulesError
-from tsm_client.service import RefusedError, TransportService, resolve_executable
+from tsm_client.service import (
+    RefusedError,
+    TransportService,
+    resolve_executable,
+    upload_root_emptied,
+)
 from tsm_client.sessions import Role, SessionRuleError
 from tsm_client.state import StateError, StateStore
 from tsm_common import protocol as P
@@ -193,6 +198,9 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--wait", type=float, default=60.0, help="segundos esperando o cache")
     pl.add_argument("--resolve", action="append", default=[], metavar="CAMINHO=ours|theirs|markers")
     pl.add_argument("--confirm-deletions", action="store_true")
+    pl.add_argument("--accept-older", action="store_true",
+                    help="aceita o Manager atrás da base local (restauração de backup): a "
+                         "base vai para a revisão dele e a pasta local não muda")
     pl.add_argument("--json", action="store_true")
     hs = with_binding(sub.add_parser("history", help="revisões do projeto"))
     hs.add_argument("--limit", type=int, default=20)
@@ -273,7 +281,12 @@ def _print_status(service: TransportService, out: TextIO, as_json: bool,
                 f"    conflitos: {s.conflicts} (destino tem conteúdo que impede a réplica; "
                 "veja 'mutagen sync list --long')\n"
             )
-        if s.status.halted:
+        if s.status.halted and upload_root_emptied(s):
+            out.write(
+                "    workspace no servidor vazio (restauração do Manager?): o próximo 'tsm "
+                "publish' ou 'tsm resume --confirm-halted' recomeça a partir da pasta local\n"
+            )
+        elif s.status.halted:
             out.write(
                 "    parada por salvaguarda: verifique as pastas; "
                 "'tsm resume --confirm-halted'\n"
@@ -368,6 +381,12 @@ def _print_pull(out: TextIO, err: TextIO, rep: PullReport, as_json: bool) -> int
             err.write("tsm: pull incompleto: arquivos mudaram durante a operação: "
                       f"{', '.join(rep.skipped)}. Rode 'tsm pull' de novo\n")
         return EXIT_CONFLICT
+    if rep.status == "older":
+        if not as_json:
+            out.write(f"base levada para r{rep.revision} (o Manager estava atrás da base "
+                      f"local); {rep.local_changes} mudança(s) local(is): revise com 'tsm "
+                      "changes' e publique com 'tsm publish'\n")
+        return EXIT_OK
     if not as_json:
         label = {"updated": "atualizado para", "up_to_date": "já atualizado em",
                  "dry_run": "prévia de"}[rep.status]
@@ -379,6 +398,17 @@ def _print_pull(out: TextIO, err: TextIO, rep: PullReport, as_json: bool) -> int
 
 def _run_collab(args: argparse.Namespace, collab: CollabService, out: TextIO,
                 err: TextIO) -> int:
+    """Comando de colaboração; os avisos do serviço (sessão reiniciada etc.) vão para a
+    saída de erro mesmo quando o comando falha."""
+    try:
+        return _collab_command(args, collab, out, err)
+    finally:
+        for notice in collab.notices:
+            err.write(f"tsm: aviso: {notice}\n")
+
+
+def _collab_command(args: argparse.Namespace, collab: CollabService, out: TextIO,
+                    err: TextIO) -> int:
     match args.command:
         case "init":
             res = collab.init(args.binding, wait=args.wait)
@@ -416,7 +446,8 @@ def _run_collab(args: argparse.Namespace, collab: CollabService, out: TextIO,
                     return EXIT_CONFIG
                 resolutions[path.replace("\\", "/")] = choice
             rep = collab.pull(dry_run=args.dry_run, wait=args.wait, resolutions=resolutions,
-                              confirm_deletions=args.confirm_deletions, binding_id=args.binding)
+                              confirm_deletions=args.confirm_deletions, binding_id=args.binding,
+                              accept_older=args.accept_older)
             return _print_pull(out, err, rep, args.json)
         case "history":
             revs = collab.history(args.limit, args.binding)

@@ -140,7 +140,7 @@ def test_status_lists_only_own_bindings(env):
     assert data["sessions"][0]["status"] == "halted-on-root-emptied"
     assert data["sessions"][1]["status"] == "absent"
     code, out, _ = env["call"]("status")
-    assert "salvaguarda" in out and "ausente" in out
+    assert "workspace no servidor vazio" in out and "ausente" in out
 
 
 def test_flush_by_role(env):
@@ -210,3 +210,16 @@ def test_identity_commands_need_the_home(env):
 def test_doctor_missing_executable(env):
     code, out, _ = env["call"]("doctor")
     assert code == EXIT_MUTAGEN and "ausente" in out
+
+
+def test_resume_confirm_halted_resets_the_emptied_upload(env):
+    """O resume não tira o upload de halted-on-root-emptied (o workspace no servidor ficou
+    vazio): só o reset; as outras sessões paradas seguem com o resume."""
+    env["state"]["sessions"] = [
+        session_json("a", "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied"),
+        session_json("b", "demo-pca", "download", "sync_D1", status="halted-on-root-emptied")]
+    code, _, _ = env["call"]("resume", "--confirm-halted")
+    assert code == EXIT_OK
+    calls = [c[0][1:] for c in env["runner"].calls if c[0][1:3] in (["sync", "reset"],
+                                                                     ["sync", "resume"])]
+    assert calls == [["sync", "reset", "sync_U1"], ["sync", "resume", "sync_D1"]]

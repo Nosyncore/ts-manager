@@ -136,6 +136,11 @@ class FakeSystem:
         n = self.nodes.get(self._path(fd, name))
         return None if n is None else E.Stat(n.kind, n.uid, n.gid, n.mode)
 
+    def listdir(self, fd: int) -> list[str]:
+        base = self.fds[fd]
+        return [posixpath.basename(p) for p in self.nodes
+                if posixpath.dirname(p) == base and p != base]
+
     def mkdir_at(self, fd: int, name: str, mode: int) -> None:
         path = self._path(fd, name)
         if path in self.nodes:
@@ -278,7 +283,8 @@ class FakeSystem:
 def layout(sys_: FakeSystem, *, config: dict | None = CONFIG, key: bool = True) -> FakeSystem:
     """Estado já preparado por uma subida anterior."""
     for name, uid, mode in (("manager", MGR, 0o700), ("projects", MGR, 0o755),
-                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755)):
+                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755),
+                            ("backups", 0, 0o700)):
         sys_.nodes[f"/srv/ts/{name}"] = Node("dir", uid, uid, mode)
     if key:
         sys_.nodes[KEY] = Node("file", 0, 0, 0o600, PUB_LINE)
@@ -327,7 +333,8 @@ def test_first_prepare_creates_the_layout_and_the_host_key():
     tmp = "/srv/ts/ssh/.host-key.tmp"
     expected = []
     for name, uid, mode in (("manager", MGR, 0o700), ("projects", MGR, 0o755),
-                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755)):
+                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755),
+                            ("backups", 0, 0o700)):
         path = f"/srv/ts/{name}"
         expected += [("mkdir", path, 0o700), ("chmod", path, mode), ("chown", path, uid, uid)]
     expected += [("mkdir", tmp, 0o700),
@@ -403,11 +410,33 @@ def test_root_is_refused(node, fragment):
     ("projects", Node("link", 0, 0, 0o777), "encontrado link"),
     ("ssh", Node("dir", 0, 0, 0o700), "/srv/ts/ssh: esperado dir root:root (0:0) 0755"),
     ("etc", Node("dir", MGR, MGR, 0o755), "/srv/ts/etc: esperado dir root:root"),
+    ("backups", Node("dir", 0, 0, 0o755), "/srv/ts/backups: esperado dir root:root (0:0) 0700"),
+    ("backups", Node("dir", MGR, MGR, 0o700), "encontrado dir 19000:19000 0700"),
 ])
 def test_directory_with_another_owner_mode_or_type_is_refused(name, node, fragment):
     sys_ = ready()
     sys_.nodes[f"/srv/ts/{name}"] = node
     assert fragment in refused(sys_)
+
+
+@pytest.mark.parametrize("node", [Node("dir", 0, 0, 0o700), Node("file", 0, 0, 0o600)])
+def test_partial_restore_blocks_the_start(node):
+    sys_ = ready()
+    sys_.nodes["/srv/ts/.tsm-restore-0123abcd"] = node
+    message = refused(sys_)
+    assert "/srv/ts/.tsm-restore-0123abcd: restauração incompleta" in message
+    assert "tsm-manager restore" in message
+
+
+def test_backups_dir_is_created_when_missing_and_its_content_is_not_read():
+    sys_ = ready()
+    del sys_.nodes["/srv/ts/backups"]
+    E.prepare(sys_, io.StringIO(), require_config=True)
+    assert sys_.nodes["/srv/ts/backups"] == Node("dir", 0, 0, 0o700)
+    sys_.nodes["/srv/ts/backups/tsm-backup-x.tar"] = Node("file", 0, 0, 0o600)
+    sys_.calls.clear()
+    E.prepare(sys_, io.StringIO(), require_config=True)
+    assert [c for c in sys_.changes if "/srv/ts/backups" in c[1]] == []
 
 
 def test_refusal_after_missing_directories_creates_nothing():

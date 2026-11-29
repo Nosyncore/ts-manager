@@ -148,5 +148,10 @@ class MutagenAdapter:
     def resume(self, ids: Sequence[str]) -> None:
         self._by_id("resume", ids, timeout=self.timeouts.create)
 
+    def reset(self, ids: Sequence[str]) -> None:
+        """Descarta o histórico da sessão (o ancestral): a próxima varredura recomeça do zero.
+        Única saída de ``halted-on-root-emptied``; ``resume`` para de novo."""
+        self._by_id("reset", ids, timeout=self.timeouts.create)
+
     def terminate(self, ids: Sequence[str]) -> None:
         self._by_id("terminate", ids)

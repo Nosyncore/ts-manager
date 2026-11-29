@@ -14,6 +14,7 @@ conferido antes da primeira alteração, então uma recusa não deixa o estado p
     /srv/ts                         root:root, sem escrita de grupo e outros (recusa)
     manager/  projects/             tsm-manager:tsm-manager 0700 / 0755 (cria)
     ssh/  etc/  tls/                root:root 0755 (cria)
+    backups/                        root:root 0700 (cria; tsm-manager backup)
     etc/manager.json                root:tsm-manager 0640 (obrigatória no run)
     ssh/ssh_host_ed25519_key[.pub]  root:root 0600 / 0644; o par é gerado se os dois faltarem
     tls/server.crt  tls/ca.crt      root:root 0644            com api.tls_cert na config
@@ -21,6 +22,7 @@ conferido antes da primeira alteração, então uma recusa não deixa o estado p
     tls/ca/  tls/ca/ca.key          root:root 0700 / 0600     na subida: tsm-manager tls init)
 
 Cada componente é aberto sem seguir links (``O_NOFOLLOW``) a partir do descritor da raiz.
+Um ``.tsm-restore-*`` em /srv/ts (restauração interrompida) impede a subida.
 A config do Manager define os projetos do helper: /etc/tsm/provision.json é gerado a partir
 do modelo da imagem e dos ``projects`` da config, que precisa ter o mesmo ``root`` e os
 mesmos grupos do modelo; a faixa de UIDs das contas de dispositivo
@@ -85,7 +87,9 @@ DIRS = (
     ("ssh", "root", "root", 0o755),
     ("etc", "root", "root", 0o755),
     ("tls", "root", "root", 0o755),
+    ("backups", "root", "root", 0o700),
 )
+RESTORE_PREFIX = ".tsm-restore-"
 TLS_DIR = f"{ROOT}/tls"
 TLS_CERT = f"{TLS_DIR}/server.crt"
 TLS_KEY = f"{TLS_DIR}/server.key"
@@ -169,6 +173,9 @@ class System:
             return self._stat(os.stat(name, dir_fd=fd, follow_symlinks=False))
         except FileNotFoundError:
             return None
+
+    def listdir(self, fd: int) -> list[str]:
+        return os.listdir(fd)
 
     def mkdir_at(self, fd: int, name: str, mode: int) -> None:
         os.mkdir(name, mode, dir_fd=fd)
@@ -315,6 +322,13 @@ def check_root(sys_) -> int:
         raise Refused(f"{ROOT}: esperado root:root sem escrita de grupo e outros, "
                       f"encontrado {_describe(st)}")
     return fd
+
+
+def check_no_partial_restore(sys_, root_fd: int) -> None:
+    for name in sorted(sys_.listdir(root_fd)):
+        if name.startswith(RESTORE_PREFIX):
+            raise Refused(f"{ROOT}/{name}: restauração incompleta; esvazie {ROOT} e rode "
+                          "'tsm-manager restore' de novo")
 
 
 def check_dirs(sys_, root_fd: int) -> list[str]:
@@ -574,6 +588,7 @@ def prepare(sys_, out, *, require_config: bool) -> bool:
     template = load_template(sys_)
     root_fd = check_root(sys_)
     try:
+        check_no_partial_restore(sys_, root_fd)
         missing = check_dirs(sys_, root_fd)
         new_key = "ssh" in missing or check_host_key(sys_, root_fd)
         cfg = read_config(sys_, root_fd, required=require_config,

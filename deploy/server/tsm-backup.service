@@ -1,0 +1,11 @@
+# Backup diário do TS Manager (estado em /srv/tsm do host, /srv/ts no contêiner).
+# Roda o backup dentro do contêiner em execução, como root (a chave de host é root 0600),
+# grava em /srv/tsm/backups/ e mantém os 7 mais recentes. Disparado por tsm-backup.timer.
+[Unit]
+Description=Backup do TS Manager
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec -u root tsm-server /opt/tsm-venv/bin/tsm-manager backup --config /srv/ts/etc/manager.json --keep 7

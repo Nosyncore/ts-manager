@@ -54,6 +54,7 @@ STATE = {
     "/srv/ts/ssh": "root:root 755 directory",
     "/srv/ts/etc": "root:root 755 directory",
     "/srv/ts/tls": "root:root 755 directory",
+    "/srv/ts/backups": "root:root 700 directory",
     "/srv/ts/tls/ca": "root:root 700 directory",
     "/srv/ts/tls/ca/ca.key": "root:root 600 regular file",
     "/srv/ts/tls/ca.crt": "root:root 644 regular file",
@@ -282,6 +283,10 @@ BAD_STATES = {
                                     "/srv/ts/tls/server.key: esperado file root:tsm-manager"),
     "tls-de-outro-dono": ("chown tsm-manager /srv/ts/tls",
                           "/srv/ts/tls: esperado dir root:root"),
+    "backups-do-manager": ("chown tsm-manager:tsm-manager /srv/ts/backups",
+                           "/srv/ts/backups: esperado dir root:root (0:0) 0700"),
+    "restauracao-incompleta": ("mkdir /srv/ts/.tsm-restore-0123abcd",
+                               "/srv/ts/.tsm-restore-0123abcd: restauração incompleta"),
     "banco-corrompido": ("printf lixo > /srv/ts/manager/manager.db && "
                          "chown tsm-manager:tsm-manager /srv/ts/manager/manager.db",
                          "migrate falhou"),

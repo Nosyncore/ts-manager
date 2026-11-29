@@ -750,3 +750,93 @@ def test_status_info_without_manager(ready):
     ready.http.fail = None
     ready.http.on("GET", HEAD, 403, {"status": P.FORBIDDEN})
     assert ready.svc.status_info()["head"] is None
+
+
+# ---------------------------------------------------------------- depois de uma restauração
+
+
+def emptied_upload(ready) -> list:
+    resets: list = []
+    ready.transport.adapter.reset = lambda ids: resets.append(list(ids))
+    ready.transport.sessions[Role.UPLOAD] = SimpleNamespace(
+        paused=False, identifier="sync_U1", name=f"tsm-{BID}-upload",
+        status=SimpleNamespace(halted=True, value="halted-on-root-emptied"))
+    return resets
+
+
+def test_publish_resets_the_upload_emptied_on_the_server(ready):
+    resets = emptied_upload(ready)
+    ready.write(SPELLS, b"mana = 99\n")
+    ready.published(2, {SPELLS: b"mana = 99\n"})
+    rep = ready.svc.publish(None)
+    assert rep.status == P.PUBLISHED
+    assert resets == [["sync_U1"], ["sync_U1"]]  # no snapshot e antes do flush
+    assert ready.transport.calls == ["flush upload"]
+    assert ready.svc.notices and "workspace no servidor estava vazio" in ready.svc.notices[0]
+
+
+def test_emptied_upload_with_an_empty_local_folder_is_refused(ready):
+    resets = emptied_upload(ready)
+    shutil.rmtree(ready.local)
+    ready.local.mkdir()
+    with pytest.raises(RefusedError, match="halted-on-root-emptied"):
+        ready.svc._require_session(ready.binding, Role.UPLOAD)
+    assert resets == [] and ready.svc.notices == []
+
+
+def test_emptied_download_is_never_reset(ready):
+    resets: list = []
+    ready.transport.adapter.reset = lambda ids: resets.append(list(ids))
+    ready.transport.sessions[Role.DOWNLOAD] = session(halted=True,
+                                                      value="halted-on-root-emptied")
+    with pytest.raises(RefusedError, match="download parada por salvaguarda"):
+        ready.svc.pull(wait=0)
+    assert resets == []
+
+
+def manager_went_back(ready) -> None:
+    """Base local em r2; o Manager restaurado de um backup de r1."""
+    ready.write(SPELLS, b"mana = 99\n")
+    ready.published(2, {SPELLS: b"mana = 99\n"})
+    assert ready.svc.publish(None).status == P.PUBLISHED
+    ready.put_cache(1, R1)
+    ready.head(1)
+
+
+def test_pull_with_the_manager_behind_the_base_is_refused(ready):
+    manager_went_back(ready)
+    with pytest.raises(RefusedError, match="--accept-older") as exc:
+        ready.svc.pull(wait=0)
+    assert "o Manager está em r1 e a base local em r2" in str(exc.value)
+    assert ready.state().base_revision == 2 and ready.read(SPELLS) == b"mana = 99\n"
+
+
+def test_pull_accept_older_moves_the_base_and_keeps_the_folder(ready):
+    manager_went_back(ready)
+    rep = ready.svc.pull(wait=0, dry_run=True, accept_older=True)
+    assert rep.status == "dry_run" and rep.local_changes == 1
+    assert ready.state().base_revision == 2
+    rep = ready.svc.pull(wait=0, accept_older=True)
+    assert rep.status == "older" and rep.revision == 1 and rep.local_changes == 1
+    st = ready.state()
+    assert (st.base_commit, st.base_revision) == (commit(1), 1)
+    assert ready.read(SPELLS) == b"mana = 99\n"
+    assert [c.path for c in ready.svc.changes()] == [SPELLS]
+    record = json.loads(Path(rep.record).read_text(encoding="utf-8"))
+    assert record["accept_older"] is True and record["to"] == commit(1)
+
+
+def test_accept_older_waits_for_the_cache_of_the_manager_head(ready):
+    manager_went_back(ready)
+    ready.put_cache(1, {**R1, SPELLS: b"mana = 7\n"})  # r1 de antes, outro commit no cache
+    info = P.RevisionInfo(PROJECT, 1, "f" * 40, {})
+    (ready.cache / P.REVISION_FILE).write_text(info.to_json(), encoding="utf-8")
+    with pytest.raises(CacheNotReady):
+        ready.svc.pull(wait=0, accept_older=True)
+    assert ready.state().base_revision == 2
+
+
+def test_accept_older_only_when_the_manager_is_behind(ready):
+    ready.head(1)
+    with pytest.raises(RefusedError, match="só vale com o Manager atrás"):
+        ready.svc.pull(wait=0, accept_older=True)

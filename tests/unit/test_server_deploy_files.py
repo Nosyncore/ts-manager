@@ -184,3 +184,40 @@ def test_requirements_are_pinned_with_hashes():
     assert _version(reqs["setuptools"][0]) >= (69,)
     # a única dependência com código nativo tem wheel para as duas arquiteturas
     assert len(reqs["pydantic-core"][1]) == 2
+
+
+def unit_file(name: str) -> dict[str, dict[str, str]]:
+    """Seções e chaves de uma unit do systemd (sem repetição de chave nos nossos arquivos)."""
+    sections: dict[str, dict[str, str]] = {}
+    current = None
+    for line in (DEPLOY / name).read_text("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], {})
+            continue
+        key, _, value = line.partition("=")
+        assert current is not None and key not in current, line
+        current[key] = value
+    return sections
+
+
+def test_backup_units_call_the_manager_inside_the_container():
+    import shlex
+
+    from tsm_manager.cli import build_parser
+
+    service = unit_file("tsm-backup.service")
+    assert service["Service"]["Type"] == "oneshot"
+    argv = shlex.split(service["Service"]["ExecStart"])
+    assert argv[:5] == ["/usr/bin/docker", "exec", "-u", "root", "tsm-server"]
+    assert argv[5] == ENTRYPOINT.MANAGER_BIN
+    args = build_parser().parse_args(argv[6:])
+    assert (args.command, args.config, args.keep, args.with_workspaces) == (
+        "backup", ENTRYPOINT.CONFIG_PATH, 7, False)
+    assert "docker.service" in service["Unit"]["After"]
+    timer = unit_file("tsm-backup.timer")
+    assert timer["Timer"] == {"OnCalendar": "*-*-* 04:00:00", "RandomizedDelaySec": "30min",
+                              "Persistent": "true", "Unit": "tsm-backup.service"}
+    assert timer["Install"]["WantedBy"] == "timers.target"
