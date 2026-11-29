@@ -23,7 +23,8 @@ Formato ``version: 2`` (JSON)::
               "tls_cert": "/srv/ts/tls/server.crt",            # sem TLS, só loopback
               "tls_key": "/srv/ts/tls/server.key",
               "openssl": "/usr/bin/openssl"},                  # só para tsm-manager tls
-      "test_faults": false,
+      "test_faults": false,                     # só com TSM_TEST_FAULTS=1 no ambiente
+      "workspace_warn_bytes": 2147483648,      # opcional; aviso por workspace (≥ 1 MiB)
       "projects": [{"id": "demo", "rules": {"allow": [], "ignore": []}, "limits": {}}]
     }
 
@@ -58,6 +59,9 @@ from tsm_manager.adapters.sshsig import default_executable
 CONFIG_VERSION = 2
 PROVISIONER_MODES = ("local", "sudo")
 DEFAULT_DATABASE = "manager/manager.db"
+TEST_FAULTS_ENV = "TSM_TEST_FAULTS"
+DEFAULT_WORKSPACE_WARN_BYTES = 2 * 1024 ** 3  # o dobro do max_total_bytes padrão
+MIN_WORKSPACE_WARN_BYTES = 1024 ** 2
 _ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 V1_MIGRATION = (
     "config.version 1 (identidade de teste) não é mais aceita; use a version 2: remova "
@@ -217,6 +221,8 @@ class ManagerConfig:
     ssh: SshConfig | None = None
     test_faults: bool = False
     api: ApiConfig = field(default_factory=ApiConfig)
+    # aviso (nunca bloqueio) quando um workspace passa disso, medido na manutenção
+    workspace_warn_bytes: int = 2 * 1024 ** 3
 
     @property
     def backups(self) -> Path:
@@ -259,7 +265,8 @@ def _limits(raw: Any, where: str) -> Limits:
     return Limits(**values)
 
 
-def load_manager_config(path: str | os.PathLike[str]) -> ManagerConfig:
+def load_manager_config(path: str | os.PathLike[str], *,
+                        environ: Mapping[str, str] | None = None) -> ManagerConfig:
     cfg_path = Path(path).resolve()
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -267,10 +274,16 @@ def load_manager_config(path: str | os.PathLike[str]) -> ManagerConfig:
         raise ManagerConfigError(f"config não encontrada: {cfg_path}") from exc
     except json.JSONDecodeError as exc:
         raise ManagerConfigError(f"{cfg_path}: JSON inválido: {exc}") from exc
-    return parse_manager_config(cfg_path, data)
+    return parse_manager_config(cfg_path, data, environ=environ)
 
 
-def parse_manager_config(path: str | os.PathLike[str], data: Any) -> ManagerConfig:
+def faults_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    """``test_faults`` só vale com ``TSM_TEST_FAULTS=1`` no ambiente (nunca na imagem)."""
+    return (os.environ if environ is None else environ).get(TEST_FAULTS_ENV) == "1"
+
+
+def parse_manager_config(path: str | os.PathLike[str], data: Any, *,
+                         environ: Mapping[str, str] | None = None) -> ManagerConfig:
     """Confere ``data`` como se fosse o conteúdo da config em ``path`` (que pode não existir
     ainda): ``root`` relativo é resolvido a partir do diretório de ``path``."""
     cfg_path = Path(path).resolve()
@@ -279,7 +292,11 @@ def parse_manager_config(path: str | os.PathLike[str], data: Any) -> ManagerConf
         raise ManagerConfigError(V1_MIGRATION)
     if version != CONFIG_VERSION or isinstance(version, bool):
         raise ManagerConfigError(f"config.version: suportada: {CONFIG_VERSION}")
-    return _load(cfg_path, data)
+    cfg = _load(cfg_path, data)
+    if cfg.test_faults and not faults_allowed(environ):
+        raise ManagerConfigError(f"config.test_faults: só vale em testes ({TEST_FAULTS_ENV}=1 "
+                                 "no ambiente)")
+    return cfg
 
 
 def _database(top: Mapping[str, Any], root: Path) -> Path:
@@ -433,7 +450,8 @@ def _auth(raw: Any) -> AuthConfig:
 def _load(cfg_path: Path, data: Mapping[str, Any]) -> ManagerConfig:
     top = _obj(data, "config",
                {"version", "root", "database", "shared_group", "workspace_group", "ssh",
-                "provisioner", "auth", "test_faults", "projects", "api"},
+                "provisioner", "auth", "test_faults", "projects", "api",
+                "workspace_warn_bytes"},
                {"version", "root", "shared_group", "workspace_group", "provisioner",
                 "projects"})
     root = Path(_text(top, "root", "config"))
@@ -461,9 +479,13 @@ def _load(cfg_path: Path, data: Mapping[str, Any]) -> ManagerConfig:
     faults = top.get("test_faults", False)
     if not isinstance(faults, bool):
         raise ManagerConfigError("config.test_faults: esperado booleano")
+    warn = top.get("workspace_warn_bytes", DEFAULT_WORKSPACE_WARN_BYTES)
+    if not isinstance(warn, int) or isinstance(warn, bool) or warn < MIN_WORKSPACE_WARN_BYTES:
+        raise ManagerConfigError("config.workspace_warn_bytes: esperado inteiro ≥ "
+                                 f"{MIN_WORKSPACE_WARN_BYTES} (1 MiB)")
     return ManagerConfig(
         cfg_path, root, projects, database,
         shared_group=_group(top, "shared_group", "config"),
         workspace_group=_group(top, "workspace_group", "config"),
         provisioner=provisioner, auth=_auth(top.get("auth")), ssh=ssh, test_faults=faults,
-        api=_api(top["api"]) if "api" in top else ApiConfig())
+        api=_api(top["api"]) if "api" in top else ApiConfig(), workspace_warn_bytes=warn)

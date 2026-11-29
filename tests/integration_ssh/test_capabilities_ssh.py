@@ -43,7 +43,7 @@ SSH = (f"ssh -i {KEY} -o BatchMode=yes -o StrictHostKeyChecking=no "
 # Passo da sonda que falha sem cada capacidade (medido; ver o docstring do módulo).
 NEEDED_BY = {
     "CHOWN": "subida",
-    "DAC_OVERRIDE": "create-device",
+    "DAC_OVERRIDE": "subida",  # o root abre manager/ (do tsm-manager, 0700) para criar logs/
     "FOWNER": "create-device",
     "KILL": "disable-device",
     "SETGID": "subida",

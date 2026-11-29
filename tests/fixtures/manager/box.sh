@@ -1,15 +1,14 @@
 #!/bin/sh
 # Apoio de teste do contêiner do Manager (não faz parte da instalação).
-#   tsm-box sshd    prepara o estado como na subida do servidor e mantém só o sshd em
-#                   primeiro plano (o Manager é iniciado e parado pelos testes)
+#   tsm-box sshd    prepara o estado como na subida do servidor e supervisiona só o sshd,
+#                   com o relay do /dev/log (o Manager é iniciado e parado pelos testes)
 #   tsm-box reset   encerra o Manager, remove as contas tsm-d-* e suas chaves e recria /srv/ts,
 #                   preservando a chave de host em /srv/ts/ssh
 set -eu
 
 case "${1:-}" in
   sshd)
-    /usr/local/sbin/tsm-entrypoint prepare
-    exec /usr/sbin/sshd -D -e
+    exec /usr/local/sbin/tsm-entrypoint sshd
     ;;
   reset)
     pkill -KILL -u tsm-manager 2>/dev/null || true

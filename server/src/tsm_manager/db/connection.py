@@ -9,6 +9,8 @@
   como texto no SQL.
 - Tabelas e índices temporários ficam em memória: o banco não grava fora do próprio
   diretório (``-wal`` e ``-shm`` ficam ao lado do arquivo).
+- Eventos de auditoria gravados numa transação (``note_audit``) chegam ao destino
+  ``audit_sink`` só depois do ``COMMIT``; numa transação desfeita, nenhum chega.
 """
 
 from __future__ import annotations
@@ -17,9 +19,12 @@ import contextlib
 import os
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+AuditSink = Callable[[dict[str, Any]], None]
 
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -80,6 +85,7 @@ class Database:
         self._all: list[sqlite3.Connection] = []
         self._all_lock = threading.Lock()
         self._closed = False
+        self.audit_sink: AuditSink | None = None
 
     def _connection(self) -> sqlite3.Connection:
         if self._closed:
@@ -103,12 +109,27 @@ class Database:
         if conn.in_transaction:
             raise DatabaseError("transação aninhada não é suportada")
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        self._local.pending = []
         try:
             yield conn
         except BaseException:
+            self._local.pending = None
             conn.execute("ROLLBACK")
             raise
-        conn.execute("COMMIT")
+        try:
+            conn.execute("COMMIT")
+        finally:
+            pending, self._local.pending = self._local.pending, None
+        sink = self.audit_sink
+        for record in pending if sink is not None else ():
+            with contextlib.suppress(Exception):  # o log nunca muda o resultado
+                sink(record)
+
+    def note_audit(self, record: dict[str, Any]) -> None:
+        """Evento gravado na transação corrente desta thread; vai ao destino no commit."""
+        pending = getattr(self._local, "pending", None)
+        if self.audit_sink is not None and pending is not None:
+            pending.append(record)
 
     def read(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
         return self.transaction(write=False)

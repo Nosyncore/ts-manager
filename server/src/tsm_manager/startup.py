@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from tsm_manager.adapters.sshsig import SshsigUnavailable
 from tsm_manager.connection import HostKeyError, load_host_keys
 from tsm_manager.identity import accounts, challenges, sessions
+from tsm_manager.usage import MEASURE_EVERY_ROUNDS
 
 if TYPE_CHECKING:
     from tsm_manager.config import ManagerConfig
@@ -105,10 +106,14 @@ class Maintenance:
     """Rodadas de manutenção numa thread daemon; ``stop`` encerra a espera."""
 
     def __init__(self, ids: IdentityServices, *, interval_s: float = MAINTENANCE_INTERVAL_S,
-                 log: Callable[[str], None] = lambda _line: None) -> None:
+                 log: Callable[[str], None] = lambda _line: None,
+                 usage: Callable[[], list[str]] | None = None,
+                 usage_every: int = MEASURE_EVERY_ROUNDS) -> None:
         self.ids = ids
         self.interval_s = interval_s
         self.log = log
+        self.usage = usage  # medição dos workspaces, só nas rodadas do laço (nunca na subida)
+        self.usage_every = usage_every
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.rounds = 0
@@ -122,10 +127,20 @@ class Maintenance:
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval_s):
+            self.tick()
+
+    def tick(self) -> None:
+        """Uma rodada do laço: a manutenção e, a cada ``usage_every``, os workspaces."""
+        try:
+            self.run_once()
+        except Exception as exc:
+            self.log(f"manutenção falhou: {type(exc).__name__}")
+        if self.usage is not None and self.rounds % self.usage_every == 0:
             try:
-                self.run_once()
+                for text in self.usage():
+                    self.log(text)
             except Exception as exc:
-                self.log(f"manutenção falhou: {type(exc).__name__}")
+                self.log(f"medição dos workspaces falhou: {type(exc).__name__}")
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, name="tsm-maintenance",
@@ -164,6 +179,7 @@ def prepare_identity(manager: Manager, *, log: Callable[[str], None]) -> Mainten
         log(f"provisionamento: operação {result.op_id} ({result.action}, dispositivo "
             f"{result.device_id}): {result.status}"
             + (f" — {result.error}" if result.error else ""))
-    maintenance = Maintenance(ids, log=log)
+    usage = getattr(manager, "usage", None)
+    maintenance = Maintenance(ids, log=log, usage=usage.run if usage is not None else None)
     maintenance.run_once()
     return maintenance

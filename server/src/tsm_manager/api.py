@@ -10,6 +10,7 @@ Erros: corpo ``{status, message}`` com o código HTTP de ``tsm_common.protocol``
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import Body, FastAPI, Header, Query, Request
@@ -27,6 +28,7 @@ from tsm_manager.api_identity import (
 )
 from tsm_manager.identity.base import IdentityError
 from tsm_manager.identity.ratelimit import RateLimiter, RefusalAudit
+from tsm_manager.logs import RequestLog
 from tsm_manager.project import Outcome
 from tsm_manager.services import Manager
 
@@ -42,9 +44,13 @@ def _outcome(o: Outcome) -> JSONResponse:
 
 
 def create_app(manager: Manager, *, limiter: RateLimiter | None = None,
-               refusals: RefusalAudit | None = None) -> FastAPI:
+               refusals: RefusalAudit | None = None,
+               request_log: Callable[[str], None] | None = None) -> FastAPI:
+    """App da API; com ``request_log``, uma linha ``request`` por requisição (``logs``)."""
     app = FastAPI(title="TS Manager", version=__version__, docs_url=None, redoc_url=None,
                   openapi_url=None)
+    if request_log is not None:
+        app.add_middleware(RequestLog, write=request_log)
     gate = SessionGate(manager)
     app.include_router(identity_router(manager, gate, limiter=limiter, refusals=refusals))
 

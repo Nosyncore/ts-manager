@@ -13,6 +13,10 @@ modo do agente, outra versão, TTY) é recusado.
 
 Códigos: 1 comando não permitido, 2 agente indisponível. Nunca 126 nem 127: com esses
 códigos o Mutagen concluiria que o agente falta e tentaria instalá-lo.
+
+Cada recusa vai para o ``/dev/log`` do contêiner (tag ``tsm-ssh-gate``) com o motivo e até
+64 bytes do comando, escapados; a sessão permitida não é registrada aqui (o sshd já registra).
+
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ REQUESTED_AGENT = f".mutagen/agents/{AGENT_VERSION}/mutagen-agent"
 MODE = "synchronizer"
 LOG_LEVELS = ("disabled", "error", "warn", "info", "debug", "trace")
 MAX_COMMAND_BYTES = 256
+LOG_COMMAND_BYTES = 64  # do comando recusado, no registro
 AGENT_PATH_ENV = "/usr/bin:/bin"
 
 EXIT_REFUSED, EXIT_UNAVAILABLE = 1, 2
@@ -68,10 +73,39 @@ def agent_env(pw) -> dict[str, str]:
             "PATH": AGENT_PATH_ENV}
 
 
-def main(environ, execve, stderr, getpwuid, getuid) -> int:
+def _shown(original: str | None) -> str:
+    """Até ``LOG_COMMAND_BYTES`` do comando pedido, entre aspas e escapado (ou ``-``)."""
+    if original is None:
+        return "-"
+    raw = original.encode("utf-8", "surrogateescape")
+    text = raw[:LOG_COMMAND_BYTES].decode("utf-8", "backslashreplace")
+    text = "".join(("\\" + ch) if ch in '"\\' else ch if ch.isprintable()
+                   else repr(ch)[1:-1] for ch in text)
+    return f'"{text}{"…" if len(raw) > LOG_COMMAND_BYTES else ""}"'
+
+
+def refusal_message(reason: str, original: str | None) -> str:
+    return f"recusado motivo={reason} comando={_shown(original)}"
+
+
+def syslog_refusal(message: str) -> None:
+    """Pelo ``/dev/log`` do contêiner; a conta vem das credenciais do kernel no receptor."""
+    import syslog
+
+    syslog.openlog("tsm-ssh-gate", 0, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_WARNING, message)
+
+
+def main(environ, execve, stderr, getpwuid, getuid, log=None) -> int:
     uid = getuid()
-    decision = decide(environ.get("SSH_ORIGINAL_COMMAND"), tty="SSH_TTY" in environ, uid=uid)
+    original = environ.get("SSH_ORIGINAL_COMMAND")
+    decision = decide(original, tty="SSH_TTY" in environ, uid=uid)
     if isinstance(decision, Refuse):
+        if log is not None:
+            try:  # o registro nunca muda a recusa
+                log(refusal_message(decision.reason, original))
+            except Exception:
+                pass
         stderr.write(MSG_REFUSED)
         return EXIT_REFUSED
     try:
@@ -86,4 +120,5 @@ def main(environ, execve, stderr, getpwuid, getuid) -> int:
 if __name__ == "__main__":
     import pwd
 
-    sys.exit(main(os.environ, os.execve, sys.stderr, pwd.getpwuid, os.getuid))
+    sys.exit(main(os.environ, os.execve, sys.stderr, pwd.getpwuid, os.getuid,
+                  log=syslog_refusal))

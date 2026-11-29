@@ -58,6 +58,7 @@ from tsm_client.service import (
     upload_root_emptied,
 )
 from tsm_client.sessions import Role, SessionRuleError
+from tsm_client.ssherrors import ssh_hint
 from tsm_client.state import StateError, StateStore
 from tsm_common import protocol as P
 
@@ -161,7 +162,8 @@ def build_parser() -> argparse.ArgumentParser:
     usr.add_parser("unblock").add_argument("id")
 
     # ------------------------------------------------------------ transporte
-    sub.add_parser("doctor", help="verifica Mutagen, ssh, daemon e o Manager (TLS)")
+    sub.add_parser("doctor", help="verifica Mutagen, ssh, daemon, o Manager (TLS) e a porta e "
+                                  "a chave de host SSH de cada vínculo")
     sub.add_parser("up", help="cria ou retoma as sessões (idempotente)")
     st = sub.add_parser("status", help="estado das sessões e do vínculo")
     st.add_argument("--json", action="store_true", help="saída em JSON")
@@ -242,6 +244,7 @@ def _print_status(service: TransportService, out: TextIO, as_json: bool,
             _print_collab(out, collab)
         return
     views = service.status()
+    projects = {b.id: b.project_id for b in service.cfg.bindings}
     if as_json:
         data = []
         for v in views:
@@ -258,6 +261,7 @@ def _print_status(service: TransportService, out: TextIO, as_json: bool,
                 "problems": [{"path": p.path, "error": p.error} for p in s.problems] if s else [],
                 "conflicts": s.conflicts if s else 0,
                 "last_error": s.last_error if s else None,
+                "hint": ssh_hint(s.last_error, projects.get(v.binding_id)) if s else None,
             })
         payload: dict[str, Any] = {"daemon": "running", "sessions": data}
         if collab is not None:
@@ -274,6 +278,9 @@ def _print_status(service: TransportService, out: TextIO, as_json: bool,
         out.write(f"    {s.alpha.endpoint.url}  ->  {s.beta.endpoint.url}\n")
         if s.last_error:
             out.write(f"    último erro: {s.last_error}\n")
+            hint = ssh_hint(s.last_error, projects.get(v.binding_id))
+            if hint:
+                out.write(f"    ação: {hint}\n")
         for prob in s.problems:
             out.write(f"    problema: {prob.path}: {prob.error}\n")
         if s.conflicts:
@@ -301,7 +308,12 @@ def _print_collab(out: TextIO, info: dict[str, Any] | None) -> None:
         out.write(f"vínculo {info['binding']}: não inicializado (rode 'tsm init')\n")
         return
     head = info.get("head")
-    head_txt = f"r{head['revision']}" if head else "Manager inacessível"
+    problem = info.get("manager_error")
+    if problem:
+        head_txt = ("TLS recusado" if problem["kind"] == "tls" else "identidade pendente"
+                    if problem.get("pending") else "identidade recusada")
+    else:
+        head_txt = f"r{head['revision']}" if head else "Manager inacessível"
     out.write(f"vínculo {info['binding']}: base r{info['base_revision']} "
               f"({info['base_commit'][:12]}), Manager em {head_txt}\n")
     if "local_changes" in info:
@@ -499,7 +511,40 @@ def _manager_report(home: Home, toolkit: Toolkit) -> list[tuple[str, str, bool]]
     hc = read_home_config(home)
     ca = Path(hc.ca_file) if hc.ca_file else None
     client = ManagerClient(hc.manager_url, transport=toolkit.transport, ca_file=ca, timeout=10)
-    return manager_lines(hc.manager_url, ca, client, probe=toolkit.tls_probe or probe_tls)
+    lines = manager_lines(hc.manager_url, ca, client, probe=toolkit.tls_probe or probe_tls)
+    return lines + _ssh_report(home, hc, toolkit)
+
+
+def _ssh_report(home: Home, hc: Any, toolkit: Toolkit) -> list[tuple[str, str, bool]]:
+    """Porta e chave de host de cada vínculo SSH (sonda sem autenticação) e a comparação
+    com a ``/connection/config`` atual, pela sessão do dispositivo."""
+    from tsm_client import ssh_check
+    from tsm_client.config import home_connections
+    from tsm_client.login import refusal
+
+    try:
+        conns = [c for c in home_connections(home, hc) if c.is_ssh]
+    except ConfigError as exc:
+        return [("ssh", str(exc), False)]
+    ssh_dir = hc.ssh_dir
+    ssh = ssh_dir / ("ssh.exe" if (ssh_dir / "ssh.exe").exists() else "ssh")
+    session: list[ManagerClient] = []
+
+    def fetch(project: str) -> Any:
+        if not session:
+            session.append(Identity(home, toolkit).session(hc)[0])
+        r = session[0].connection_config(project)
+        if not r.ok:
+            raise refusal(r, f"configuração de conexão do projeto {project}")
+        return r.body
+
+    lines: list[tuple[str, str, bool]] = []
+    for conn in conns:
+        lines.append(ssh_check.probe_line(conn, ssh, home.ssh_home,
+                                          toolkit.ssh_run or ssh_check.run_ssh))
+        lines.append(ssh_check.host_key_line(conn, fetch, server_id=hc.server_id,
+                                             device_id=hc.device_id))
+    return lines
 
 
 def _run_transport(args: argparse.Namespace, cfg: Config, service: TransportService,
@@ -530,6 +575,12 @@ def _run_transport(args: argparse.Namespace, cfg: Config, service: TransportServ
                 except (ConfigError, GitUnavailable) as exc:
                     err.write(f"tsm: estado do vínculo indisponível: {exc}\n")
             _print_status(service, out, args.json, info)
+            # sessões listadas mesmo com a identidade ou o TLS recusados; o código diz qual
+            problem = (info or {}).get("manager_error")
+            if problem:
+                tls = problem["kind"] == "tls"
+                err.write(f"tsm: {'recusado: ' if tls else ''}{problem['message']}\n")
+                return EXIT_REFUSED if tls else EXIT_IDENTITY
         case "flush":
             role = Role(args.role) if args.role else None
             for s in service.flush(role):
@@ -601,6 +652,14 @@ def _print_list(out: TextIO, rows: list[dict[str, Any]], as_json: bool,
         out.write(fmt(row) + "\n")
 
 
+def _size(n: int) -> str:
+    """Tamanho com uma casa decimal e vírgula (``2,3 GiB``, ``512,0 MiB``)."""
+    for unit, scale in (("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
+        if n >= scale:
+            return f"{n / scale:.1f}".replace(".", ",") + f" {unit}"
+    return f"{n} B"
+
+
 def _warn_ssh_pending(err: TextIO, result: dict[str, Any]) -> None:
     for item in ssh_pending(result):
         err.write(f"tsm: aviso: a parte SSH de {item.get('device_id')} ficou pendente "
@@ -647,6 +706,9 @@ def _run_admin(args: argparse.Namespace, admin: AdminService, out: TextIO,
         case ("devices", "list"):
             def fmt(d: dict[str, Any]) -> str:
                 note = " [revogação SSH pendente]" if d.get("ssh_revocation_pending") else ""
+                ws = d.get("workspace") or {}
+                if ws.get("over_limit"):
+                    note += (f" [workspace {_size(ws['bytes'])} > {_size(ws['limit'])}]")
                 return (f"{d['id']} {d['status']:<12} {d['fingerprint']} "
                         f"{d['user']['display_name']} / {d['name']}{note}")
             _print_list(out, admin.devices_list(), as_json, fmt, "nenhum dispositivo")
@@ -784,6 +846,9 @@ def run(argv: Sequence[str], *, config: Config | None = None,
         return EXIT_MUTAGEN
     except MutagenError as exc:
         err.write(f"tsm: erro do Mutagen ({type(exc).__name__}): {exc}\n")
+        hint = ssh_hint(exc.stderr or str(exc), getattr(args, "project", None))
+        if hint:
+            err.write(f"tsm: {hint}\n")
         return EXIT_MUTAGEN
 
 

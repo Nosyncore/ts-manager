@@ -27,7 +27,10 @@ Regras:
   ~/.mutagen/agents/<versão> root:root 0755 e o link mutagen-agent para o agente da imagem,
   componente a componente por descritor (a conta é dona de ~/.mutagen);
 - saída: uma linha JSON; códigos 0 ok, 2 argumento inválido, 3 conflito, 4 falha do sistema;
-- uma linha de syslog (logger -t tsm-provision) por execução.
+- uma linha de syslog (logger -t tsm-provision) por execução e a mesma execução em
+  <root>/manager/logs/provision.log (root:<manager_group> 0640; hora, verbo, conta, projeto,
+  UID, resultado e tempo), aberto por descritor sem seguir links e girado em 1 MiB; uma
+  falha do log nunca muda o resultado.
 """
 
 from __future__ import annotations
@@ -75,6 +78,9 @@ KEYS_DIR_MODE = 0o755
 KEY_FILE_MODE = 0o644
 MUTAGEN_DIR_MODE = 0o700
 AGENTS_DIR_MODE = 0o755
+LOG_NAME = "provision.log"  # em <root>/manager/logs/ (root:<manager_group> 0750)
+LOG_FILE_MODE = 0o640
+LOG_MAX_BYTES = 1024 * 1024
 
 # Sempre com fullmatch: com match e "$", um fim de linha no valor passaria.
 ACCOUNT_RE = re.compile(r"tsm-d-[0-9a-f]{12}")
@@ -408,6 +414,46 @@ class RealSystem:
     def today(self) -> int:
         return int(time.time() // 86400)
 
+    def now(self) -> float:
+        return time.time()
+
+    def append_log(self, root: str, gid: int, data: bytes) -> None:
+        """Acrescenta ``data`` a ``<root>/manager/logs/provision.log`` por descritor, sem
+        seguir links: ``logs/`` tem de ser diretório de root sem escrita de grupo e outros, e o
+        arquivo, regular, de root e com um só link. Com ``LOG_MAX_BYTES`` ou mais, o arquivo
+        vira ``provision.log.1`` (o anterior é substituído) antes da escrita."""
+        import stat as st
+        fds: list[int] = []
+        try:
+            fds.append(os.open(root, os.O_RDONLY | _NOFOLLOW | _DIRECTORY))
+            for name in ("manager", "logs"):
+                fds.append(os.open(name, os.O_RDONLY | _NOFOLLOW | _DIRECTORY,
+                                   dir_fd=fds[-1]))
+            logs = fds[-1]
+            d = os.fstat(logs)
+            if d.st_uid != 0 or d.st_mode & 0o022:
+                raise Failure("logs/ não é diretório de root")
+            for attempt in (1, 2):
+                f = os.open(LOG_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW,
+                            LOG_FILE_MODE, dir_fd=logs)
+                try:
+                    s = os.fstat(f)
+                    if not st.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_nlink != 1:
+                        raise Failure(f"{LOG_NAME} não é arquivo regular de root com um só link")
+                    if attempt == 1 and s.st_size >= LOG_MAX_BYTES:
+                        os.rename(LOG_NAME, LOG_NAME + ".1", src_dir_fd=logs, dst_dir_fd=logs)
+                        continue
+                    if (s.st_gid, st.S_IMODE(s.st_mode)) != (gid, LOG_FILE_MODE):
+                        os.fchown(f, 0, gid)
+                        os.fchmod(f, LOG_FILE_MODE)
+                    os.write(f, data)
+                    return
+                finally:
+                    os.close(f)
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+
     def monotonic(self) -> float:
         return time.monotonic()
 
@@ -732,11 +778,41 @@ def _log(system, verb: str, account: str, result: str) -> None:
         system.run([LOGGER, "-t", "tsm-provision", "--", f"{verb} {account} {result}"])
 
 
+def log_line(when: float, verb: str, account: str, project: str | None, uid: int | None,
+             result: str, ms: float, detail: str | None = None) -> bytes:
+    """Linha do ``provision.log``: hora UTC, verbo, conta, projeto, UID, resultado e tempo."""
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+    text = (f"{stamp} {verb} {account} {project or '-'} {'-' if uid is None else uid} "
+            f"{result} {round(ms)}ms")
+    if detail:
+        text += " " + json.dumps(detail, ensure_ascii=False)
+    return (text + "\n").encode("utf-8")
+
+
+def _record(system, cfg: Config | None, line: bytes) -> None:
+    """``provision.log``; uma falha só vira um aviso no ``logger`` (nunca muda o resultado)."""
+    if cfg is None:
+        return
+    try:
+        gid = system.getgrnam(cfg.manager_group)
+        if gid is None:
+            raise Failure(f"grupo ausente: {cfg.manager_group}")
+        system.append_log(cfg.root, gid, line)
+    except Exception as exc:
+        reason = (str(exc) if isinstance(exc, Failure)
+                  else getattr(exc, "strerror", None) or type(exc).__name__)
+        with contextlib.suppress(Exception):
+            system.run([LOGGER, "-t", "tsm-provision", "--",
+                        f"{LOG_NAME} indisponível: {reason}"])
+
+
 def main(argv: list[str], stdin, stdout, stderr, system=None,
          config_path: str = CONFIG_PATH) -> int:
     system = system or RealSystem()
+    started = system.monotonic()
     verb = argv[0] if argv else ""
     account = "-"
+    cfg = project = uid = None
     try:
         if verb not in VERBS:
             raise Invalid("verbo desconhecido")
@@ -779,7 +855,11 @@ def main(argv: list[str], stdin, stdout, stderr, system=None,
     if error is not None:
         result = {"ok": False, "error": error, **result}
         stderr.write(f"tsm-provision: {error}\n")
-    _log(system, verb if verb in VERBS else "-", account, error or "ok")
+    shown_verb = verb if verb in VERBS else "-"
+    _log(system, shown_verb, account, error or "ok")
+    _record(system, cfg, log_line(system.now(), shown_verb, account, project, uid,
+                                  error or "ok", (system.monotonic() - started) * 1000,
+                                  result.get("detail") if error else None))
     stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
     return code
 

@@ -94,6 +94,9 @@ class Manager:
                               faults=faults)
             for pid, p in cfg.projects.items()
         }
+        from tsm_manager.usage import UsageMonitor
+
+        self.usage = UsageMonitor(self, clock=clock)
 
     @property
     def server_id(self) -> str:

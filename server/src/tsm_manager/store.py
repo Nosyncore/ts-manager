@@ -84,6 +84,8 @@ class Store:
                 "INSERT INTO audit_logs (at, event, project_id, actor_user, actor_device, "
                 "fields) VALUES (?, ?, ?, ?, ?, ?)",
                 (self._now(), event, self.project_id, user, device, _dump(fields)))
+            self.db.note_audit({"event": event, "project": self.project_id, "user": user,
+                                "device": device, "fields": dict(fields)})
 
     def read_audit(self, limit: int = 100) -> list[dict[str, Any]]:
         """Eventos do projeto, do mais recente para o mais antigo."""

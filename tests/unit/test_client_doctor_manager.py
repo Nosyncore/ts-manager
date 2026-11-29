@@ -149,6 +149,50 @@ def test_cli_doctor_includes_the_manager(tmp_path):
     assert code == EXIT_MUTAGEN and "ERRO health: HTTP 500" in out
 
 
+def ssh_doctor(cli: Cli, ssh_result) -> tuple[int, str, list]:
+    from tsm_client.ssh_check import SshResult
+
+    calls: list = []
+
+    def ssh_run(argv, env):
+        calls.append((list(argv), env.get("HOME")))
+        return SshResult(*ssh_result)
+
+    out = io.StringIO()
+    toolkit = cli.toolkit()
+    toolkit.tls_probe = ok_probe
+    toolkit.ssh_run = ssh_run
+    code = run(["--home", str(cli.home), "doctor"], toolkit=toolkit,
+               service_factory=lambda cfg: DoctorSvc(), collab_factory=cli.collab,
+               environ={}, out=out, err=io.StringIO())
+    return code, out.getvalue(), calls
+
+
+def test_cli_doctor_checks_the_ssh_port_and_the_host_key(tmp_path):
+    from tests.unit.test_cli_identity import conn_data
+    from tests.unit.test_client_sshconfig import B1
+    from tests.unit.client_fakes import fake_key
+
+    cli = Cli(tmp_path).logged()
+    cli.t.on("GET", "/connection/config", 200, conn_data(port=2222))
+    assert cli("bind", "--project", "demo", "--local", str(tmp_path / "w"))[0] == EXIT_OK
+    cli.t.on("GET", "/health", 200, {})
+    code, out, calls = ssh_doctor(cli, (255, "x@ts.example.net: Permission denied "
+                                             "(publickey).\n"))
+    assert code == EXIT_OK, out
+    assert f"ok  ssh {B1}: porta ts.example.net:2222 aberta, chave de host confere" in out
+    assert f"ok  chave de host {B1}: igual à do Manager (1 chave(s))" in out
+    assert calls[0][0][-2:] == [f"tsm-{B1}", "true"]
+    assert calls[0][1] == str(cli.home / "ssh")
+    cli.t.routes[("GET", "/connection/config")].clear()
+    cli.t.on("GET", "/connection/config", 200, conn_data(port=2222, keys=[fake_key(951)]))
+    code, out, _ = ssh_doctor(cli, (255, "ssh: connect to host ts.example.net port 2222: "
+                                         "Connection refused\n"))
+    assert code == EXIT_MUTAGEN
+    assert f"ERRO ssh {B1}: sem conexão SSH com ts.example.net:2222 (Connection refused)" in out
+    assert f"ERRO chave de host {B1}: o Manager anuncia outro endereço ou outra chave" in out
+
+
 def test_manager_report_needs_an_enrolled_home(tmp_path):
     from tsm_client.cli import _manager_report
     from tsm_client.enroll import Toolkit

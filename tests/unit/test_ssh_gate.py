@@ -153,3 +153,57 @@ def test_main_reports_unavailable_agent(error, pw):
 
 def test_script_header():
     assert GATE_PATH.read_text("utf-8").splitlines()[0] == "#!/usr/bin/python3 -I"
+
+
+# ---------------------------------------------------------------- registro da recusa
+
+
+def run_logged(environ, *, uid=20000, log_error=None):
+    messages = []
+
+    def log(message):
+        messages.append(message)
+        if log_error is not None:
+            raise log_error
+
+    err = io.StringIO()
+    code = G.main(environ, Exec(), err, lambda n: PW, lambda: uid, log=log)
+    return code, err.getvalue(), messages
+
+
+@pytest.mark.parametrize(("environ", "uid", "message"), [
+    ({}, 20000, "recusado motivo=shell comando=-"),
+    ({"SSH_ORIGINAL_COMMAND": "id"}, 20000, 'recusado motivo=comando comando="id"'),
+    ({"SSH_ORIGINAL_COMMAND": OK, "SSH_TTY": "/dev/pts/0"}, 20000,
+     f'recusado motivo=tty comando="{OK[:64]}…"'),
+    ({"SSH_ORIGINAL_COMMAND": OK}, 0, f'recusado motivo=root comando="{OK[:64]}…"'),
+    ({"SSH_ORIGINAL_COMMAND": "x" * 300}, 20000,
+     'recusado motivo=longo comando="' + "x" * 64 + '…"'),
+    ({"SSH_ORIGINAL_COMMAND": 'a\nb "c" \\d\x1b'}, 20000,
+     'recusado motivo=comando comando="a\\nb \\"c\\" \\\\d\\x1b"'),
+    ({"SSH_ORIGINAL_COMMAND": "ação \udcff"}, 20000,
+     'recusado motivo=comando comando="ação \\\\xff"'),
+])
+def test_refusal_is_logged_with_reason_and_escaped_command(environ, uid, message):
+    code, err, messages = run_logged(environ, uid=uid)
+    assert (code, err) == (1, "tsm-ssh-gate: comando não permitido\n")
+    assert messages == [message]
+
+
+def test_log_failure_does_not_change_the_refusal():
+    code, err, messages = run_logged({"SSH_ORIGINAL_COMMAND": "id"},
+                                     log_error=OSError("sem /dev/log"))
+    assert (code, err) == (1, "tsm-ssh-gate: comando não permitido\n") and len(messages) == 1
+
+
+def test_allowed_session_is_not_logged():
+    messages = []
+    with pytest.raises(SystemExit, match="não retorna"):
+        G.main({"SSH_ORIGINAL_COMMAND": OK}, Exec(), io.StringIO(), lambda n: PW,
+               lambda: 20000, log=messages.append)
+    assert messages == []
+
+
+def test_script_main_logs_through_syslog():
+    source = GATE_PATH.read_text("utf-8")
+    assert "log=syslog_refusal" in source and "syslog.LOG_AUTH" in source

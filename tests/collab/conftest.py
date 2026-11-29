@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -168,7 +169,7 @@ class Collab:
     def verify(self) -> None:
         out = subprocess.run([sys.executable, "-m", "tsm_manager", "verify", "--config",
                               str(self.manager.cfg)], capture_output=True, text=True,
-                             encoding="utf-8")
+                             encoding="utf-8", env={**os.environ, **self.manager.env_extra})
         assert out.returncode == 0, out.stdout + out.stderr
 
     def all_pcs(self) -> list[Pc]:
@@ -182,7 +183,7 @@ def collab(tmp_path: Path, mutagen_exe: Path) -> Iterator[Collab]:
     srv.cli("migrate")
     srv.cli("init-project", "--project", "demo", "--from", str(DEMO))
     srv.start()
-    operator = Manager(load_manager_config(srv.cfg))
+    operator = Manager(load_manager_config(srv.cfg, environ=srv.env_extra))
     seed = Seed(operator.identity, tmp_path / "keys")
     sentinel = tmp_path / "sentinel"
     sentinel.mkdir()

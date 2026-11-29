@@ -311,16 +311,14 @@ def _restore(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 def _serve(manager, listen, out: TextIO) -> int:
     from tsm_manager.api import create_app
+    from tsm_manager.logs import LogWriter
     from tsm_manager.serving import build_server
-
-    def log(line: str) -> None:
-        out.write(line + "\n")
-        out.flush()
-
     from tsm_manager.startup import prepare_identity
 
+    log = LogWriter(out)  # linhas inteiras, uma trava para todas as threads
+    manager.db.audit_sink = log.event  # eventos de auditoria, depois de cada commit
     maintenance = prepare_identity(manager, log=log)
-    server = build_server(create_app(manager), listen)
+    server = build_server(create_app(manager, request_log=log), listen)
     log(f"API em {listen.url}" + (" (TLS)" if listen.tls else ""))
     maintenance.start()
     out.flush()

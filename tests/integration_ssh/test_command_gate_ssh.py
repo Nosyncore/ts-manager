@@ -130,6 +130,7 @@ def test_mutagen_syncs_through_the_gate(box, pcs):
         assert box.c.sh(f"stat -c %F {link}; readlink {link}").stdout.split("\n")[:2] == [
             "symbolic link", AGENT]
     assert "subsystem" not in log
+    assert "tsm-ssh-gate:" not in log  # sessão permitida não é registrada pelo gate
     processes = box.c.sh(f"ps -o user=,args= -u {ana.account}").stdout
     assert f"{AGENT} synchronizer --log-level=" in processes, processes
     print(f"\nbind dos dois dispositivos: {world['bind_s']} s; sessões SSH por conta: "
@@ -172,11 +173,39 @@ REFUSED = [
 def test_gate_refuses_everything_but_the_agent(box, pcs, command):
     _, ana = pcs
     before = home_manifest(box, ana.account)
+    since = box.now()
     r = ana.ssh() if command is None else ana.ssh(command)
     assert reaches_gate(r), (r.returncode, r.stdout, r.stderr)
     assert r.returncode not in (126, 127) and r.stdout == ""
     assert home_manifest(box, ana.account) == before
     assert box.c.sh("test -e /tmp/pwned", check=False).returncode == 1
+    # a recusa fica no log do servidor, com a conta pelo UID do kernel
+    uid = box.c.sh(f"id -u {ana.account}").stdout.strip()
+    if command is None:
+        expected = "motivo=shell comando=-"
+    else:
+        shown = command.encode()[:64].decode()
+        expected = f'motivo=comando comando="{shown}{"…" if len(command) > 64 else ""}"'
+    line = f" syslog uid={uid} user={ana.account} tsm-ssh-gate: recusado {expected}"
+
+    def logged() -> bool:
+        return line in box.sshd_log(since)
+
+    wait_until(logged, 30, 0.5, "recusa do gate no log do servidor")
+
+
+def test_device_account_cannot_log_as_the_helper(box, pcs):
+    _, ana = pcs
+    since = box.now()
+    assert box.as_account(ana.account, "logger -t tsm-provision forjado-pela-conta"
+                          ).returncode == 0
+    uid = box.c.sh(f"id -u {ana.account}").stdout.strip()
+
+    def logged() -> bool:
+        return (f" syslog uid={uid} user={ana.account} tsm-provision: forjado-pela-conta"
+                in box.sshd_log(since))
+
+    wait_until(logged, 30, 0.5, "linha da conta no log do servidor")
 
 
 def test_scp_and_sftp_are_refused(box, pcs, tmp_path):

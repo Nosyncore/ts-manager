@@ -1,7 +1,7 @@
 # Capacidades do contêiner do servidor: --cap-drop ALL e só estas, uma por linha.
 # Cada uma sustenta um passo medido (sem ela, o passo falha):
 CHOWN         # useradd do helper e donos dos diretórios de /srv/ts na subida
-DAC_OVERRIDE  # helper nos diretórios do Manager e da conta (create-device)
+DAC_OVERRIDE  # manager/logs na subida e helper nos diretórios do Manager e da conta
 FOWNER        # helper ajustando modos de arquivos de outro dono (create-device)
 KILL          # helper encerrando os processos da conta (disable-device)
 SETGID        # sudo, sshd e a troca para tsm-manager na subida

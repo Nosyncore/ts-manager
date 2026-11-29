@@ -50,6 +50,7 @@ MANAGER_IDS = "uid=19000(tsm-manager) gid=19000(tsm-manager) " \
 STATE = {
     "/srv/ts": "root:root 755 directory",
     "/srv/ts/manager": "tsm-manager:tsm-manager 700 directory",
+    "/srv/ts/manager/logs": "root:tsm-manager 750 directory",
     "/srv/ts/projects": "tsm-manager:tsm-manager 755 directory",
     "/srv/ts/ssh": "root:root 755 directory",
     "/srv/ts/etc": "root:root 755 directory",
@@ -83,12 +84,13 @@ class Servers:
         write_server_config(self.image, name, config, script)
         return name
 
-    def run(self, volume: str, *args: str, publish: bool = False) -> str:
+    def run(self, volume: str, *args: str, publish: bool = False,
+            options: tuple[str, ...] = ()) -> str:
         name = f"tsm-server-{uuid.uuid4().hex[:8]}"
         self.containers.append(name)
         ports = ["-p", "127.0.0.1::22"] if publish else []
         docker("run", "-d", "--platform", PLATFORM, "--name", name, *capability_args(),
-               *ports, "-v", f"{volume}:/srv/ts", self.image, *args)
+               *ports, *options, "-v", f"{volume}:/srv/ts", self.image, *args)
         return name
 
     def prepared(self) -> str:
@@ -180,6 +182,7 @@ def test_image_has_only_the_production_pieces(server_image, manager_image):
     assert config["Entrypoint"] == ["/usr/bin/tini", "--", "/usr/local/sbin/tsm-entrypoint"]
     assert not config.get("Cmd")
     assert config["Volumes"] == {"/srv/ts": {}}
+    assert not [e for e in config.get("Env") or [] if e.startswith("TSM_")], config["Env"]
     label = config["Labels"]["org.opencontainers.image.revision"]
     assert re.fullmatch(r"[0-9a-f]{7,40}(-dirty)?", label), label
 
@@ -246,9 +249,12 @@ def test_first_start_prepares_the_state(servers, ssh_dir):
                           check=False).stdout.splitlines()
     keys = [line.split()[1:3] for line in scan if line.strip() and not line.startswith("#")]
     assert [tuple(k) for k in keys] == [public_key(name)], scan
+    assert sh(name, "stat -c '%U:%G %a %F' /dev/log").stdout.strip() == "root:root 666 socket"
     text = logs(name)
     assert "tsm-entrypoint: chave de host gerada em /srv/ts/ssh (SHA256:" in text
+    assert "tsm-entrypoint: criado /srv/ts/manager/logs (root:tsm-manager 0750)" in text
     assert "tsm-entrypoint: sshd e Manager em execução" in text
+    assert "log do sistema indisponível" not in text
 
 
 def test_recreated_container_keeps_host_key_and_server_id(servers):
@@ -285,6 +291,8 @@ BAD_STATES = {
                           "/srv/ts/tls: esperado dir root:root"),
     "backups-do-manager": ("chown tsm-manager:tsm-manager /srv/ts/backups",
                            "/srv/ts/backups: esperado dir root:root (0:0) 0700"),
+    "logs-do-manager": ("chown tsm-manager /srv/ts/manager/logs",
+                        "/srv/ts/manager/logs: esperado dir root:tsm-manager (0:19000) 0750"),
     "restauracao-incompleta": ("mkdir /srv/ts/.tsm-restore-0123abcd",
                                "/srv/ts/.tsm-restore-0123abcd: restauração incompleta"),
     "banco-corrompido": ("printf lixo > /srv/ts/manager/manager.db && "
@@ -305,6 +313,81 @@ def test_bad_state_stops_the_container(servers, case):
     assert fragment in text, text
     assert "sshd e Manager em execução" not in text
     assert servers.manifest(volume) == before
+
+
+def test_fault_injection_config_never_starts_in_the_image(servers):
+    """``test_faults`` recusado, mesmo com a variável no ``docker run`` (o entrypoint
+    reconstrói o ambiente do Manager e não a repassa)."""
+    # a flag entra depois do tls init, que também lê a config (e a recusaria)
+    volume = servers.volume(server_config(), script=(
+        f"sed -i 's/\"version\": 2,/\"version\": 2, \"test_faults\": true,/' {SERVER_CONFIG}"
+        f" && grep -q '\"test_faults\": true' {SERVER_CONFIG}"))
+    for options in ((), ("-e", "TSM_TEST_FAULTS=1")):
+        name = servers.run(volume, options=options)
+        assert wait_exit(name) == 1
+        text = logs(name)
+        assert "config.test_faults: só vale em testes (TSM_TEST_FAULTS=1" in text, text
+        assert "migrate falhou (código 2); o Manager não sobe" in text, text
+
+
+REQUESTS = r"""
+import json, ssl, urllib.error, urllib.request
+ctx = ssl.create_default_context(cafile="/srv/ts/tls/ca.crt")
+def call(method, path, body=None):
+    req = urllib.request.Request("https://127.0.0.1:8443" + path, method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer tsm-s-NAOREGISTRAR"})
+    try:
+        return urllib.request.urlopen(req, context=ctx, timeout=30).status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+print(call("POST", "/auth/verify", {"challenge_id": "00000000-0000-4000-8000-000000000000",
+                                     "signature": "x"}))
+print(call("GET", "/nada?token=tsm-s-NAOREGISTRAR"))
+"""
+
+
+def test_logs_reach_the_container_output(servers):
+    name = servers.run(servers.volume(server_config()))
+    wait_healthy(name)
+    assert sh(name, f"python3 -c '{REQUESTS}'").stdout.split() == ["401", "404"]
+    # qualquer resultado serve (sem o projeto inicializado, a conta inexistente dá "system")
+    sh(name, "sudo -n /usr/local/libexec/tsm-provision inspect-device tsm-d-000000000001 demo"
+             " > /dev/null", user="tsm-manager", check=False)
+    sh(name, "logger -t tsm-provision forjado", user="nobody")
+
+    def logged() -> bool:
+        return "forjado" in logs(name)
+
+    wait_until(logged, 30, 0.5, "linha forjada no log do contêiner")
+    text = logs(name)
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+    assert re.search(stamp + r" request ip=127\.0\.0\.1 method=POST path=/auth/verify "
+                     r"status=401 ms=\d+", text), text
+    assert re.search(stamp + r" request ip=127\.0\.0\.1 method=GET path=/nada status=404 ", text)
+    assert re.search(stamp + r" request ip=127\.0\.0\.1 method=GET path=/health status=200 ",
+                     text)
+    assert re.search(stamp + r" event name=auth_refused project=- user=- device=- fields=",
+                     text), text
+    assert "NAOREGISTRAR" not in text
+    assert re.search(stamp + r" syslog uid=19000 user=tsm-manager sudo: +tsm-manager : .*"
+                     r"COMMAND=/usr/local/libexec/tsm-provision inspect-device "
+                     r"tsm-d-000000000001 demo", text), text
+    assert re.search(stamp + r" syslog uid=0 user=root tsm-provision: inspect-device "
+                     r"tsm-d-000000000001 (ok|system)", text), text
+    assert re.search(stamp + r" syslog uid=65534 user=nobody tsm-provision: forjado", text)
+    log = "/srv/ts/manager/logs/provision.log"
+    assert sh(name, f"stat -c '%U:%G %a %F' {log}").stdout.strip() == \
+        "root:tsm-manager 640 regular file"
+    lines = sh(name, f"cat {log}", user="tsm-manager").stdout.splitlines()
+    assert re.fullmatch(stamp + r" inspect-device tsm-d-000000000001 demo - "
+                        r'(ok|system) \d+ms( ".+")?', lines[-1]), lines
+    # o Manager lê, mas não escreve nem remove nada em logs/
+    denied = sh(name, f"echo x >> {log}; rm -f {log}; touch /srv/ts/manager/logs/x",
+                user="tsm-manager", check=False)
+    assert denied.returncode != 0 and sh(name, f"wc -l < {log}").stdout.strip() == \
+        str(len(lines))
 
 
 @pytest.mark.parametrize("process", ["sshd", "manager"])

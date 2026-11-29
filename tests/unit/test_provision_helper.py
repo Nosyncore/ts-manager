@@ -13,6 +13,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -79,6 +80,16 @@ class FakeSystem:
     clock: float = 0.0
     next_id: int = 2000
     fds: dict = field(default_factory=dict)
+    log_lines: list = field(default_factory=list)   # (root, gid, linha) do provision.log
+    log_error: Exception | None = None
+
+    def now(self) -> float:
+        return 1_796_000_000.0 + self.clock  # 2026-11-30T00:53:20Z
+
+    def append_log(self, root: str, gid: int, data: bytes) -> None:
+        if self.log_error is not None:
+            raise self.log_error
+        self.log_lines.append((root, gid, data))
 
     def __post_init__(self) -> None:
         for path in ("/", "/srv", "/srv/ts", "/srv/ts/projects", "/srv/ts/projects/demo",
@@ -1120,3 +1131,93 @@ def test_real_system_lookups_by_id():
     assert real.getgrgid(os.getgid()) == real.group_name(os.getgid())
     assert real.getpwuid(59_999) is None
     assert real.getgrgid(59_998) is None
+
+
+# ---------------------------------------------------------------- provision.log
+
+LOG_TIME = "2026-11-30T00:53:20Z"
+
+
+def log_texts(system: FakeSystem) -> list[str]:
+    assert all(root == "/srv/ts" and gid == GIDS["tsm-manager"]
+               for root, gid, _ in system.log_lines)
+    return [line.decode("utf-8") for _, _, line in system.log_lines]
+
+
+def loggers(system: FakeSystem) -> list[str]:
+    return [c[1][-1] for c in system.calls if c[0] == "run" and c[1][0] == H.LOGGER]
+
+
+def test_each_execution_goes_to_the_provision_log(system):
+    assert call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A + "\n").code == 0
+    assert call(system, "inspect-device", ACCOUNT, "demo").code == 0
+    assert call(system, "disable-device", ACCOUNT).code == 0
+    assert log_texts(system) == [
+        f"{LOG_TIME} create-device {ACCOUNT} demo {UID} ok 0ms\n",
+        f"{LOG_TIME} inspect-device {ACCOUNT} demo - ok 0ms\n",
+        f"{LOG_TIME} disable-device {ACCOUNT} - - ok 0ms\n"]
+    assert loggers(system) == [f"create-device {ACCOUNT} ok", f"inspect-device {ACCOUNT} ok",
+                               f"disable-device {ACCOUNT} ok"]
+
+
+def test_refusals_go_to_the_provision_log_with_the_detail(system):
+    assert call(system, "create-device", ACCOUNT, "demo", "99", key=KEY_A + "\n").code == 2
+    created(system)
+    system.users["outra"] = H.PwEntry("outra", UID + 1, UID + 1, "/home/outra")
+    r = call(system, "create-device", ACCOUNT, "demo", str(UID + 1), key=KEY_A + "\n")
+    assert r.code == 3
+    first, last = log_texts(system)[0], log_texts(system)[-1]
+    assert first.startswith(f"{LOG_TIME} create-device {ACCOUNT} demo - invalid 0ms \"")
+    assert last == (f"{LOG_TIME} create-device {ACCOUNT} demo {UID + 1} conflict 0ms "
+                    f"{json.dumps(r.out['detail'], ensure_ascii=False)}\n")
+
+
+def test_time_is_measured_around_the_whole_execution(system):
+    system.procs[ACCOUNT] = 1
+    system.stubborn.add(ACCOUNT)
+    created(system)
+    system.log_lines.clear()
+    assert call(system, "disable-device", ACCOUNT).code == 4  # espera os processos
+    [line] = log_texts(system)
+    ms = int(re.search(r" system (\d+)ms ", line).group(1))
+    assert ms >= 1000 * CONFIG["process_wait_s"]
+
+
+@pytest.mark.parametrize("argv", [["nada"], ["create-device", ACCOUNT]])
+def test_without_a_config_only_the_logger_records(system, argv):
+    assert call(system, *argv).code == 2
+    assert system.log_lines == [] and loggers(system) == ["- - invalid"
+                                                          if argv == ["nada"]
+                                                          else "create-device - invalid"]
+
+
+def test_not_root_only_the_logger_records(system):
+    system.root = False
+    assert call(system, "inspect-device", ACCOUNT, "demo").code == 4
+    assert system.log_lines == []
+
+
+@pytest.mark.parametrize(("error", "reason"), [
+    (H.Failure("logs/ não é diretório de root"), "logs/ não é diretório de root"),
+    (PermissionError(13, "Permission denied"), "Permission denied"),
+    (OSError(40, "Too many levels of symbolic links"), "Too many levels of symbolic links"),
+    (RuntimeError("x"), "RuntimeError"),
+])
+def test_log_failure_becomes_a_logger_warning_and_keeps_the_result(system, error, reason):
+    system.log_error = error
+    r = call(system, "create-device", ACCOUNT, "demo", str(UID), key=KEY_A + "\n")
+    assert r.code == 0 and r.out["ok"] is True
+    assert loggers(system)[-1] == f"provision.log indisponível: {reason}"
+
+
+def test_missing_manager_group_skips_the_file(system):
+    del system.groups["tsm-manager"]
+    call(system, "inspect-device", ACCOUNT, "demo")
+    assert system.log_lines == []
+    assert loggers(system)[-1] == "provision.log indisponível: grupo ausente: tsm-manager"
+
+
+def test_log_line_quotes_the_detail():
+    assert H.log_line(0.0, "delete-device", ACCOUNT, "demo", None, "system", 12.4,
+                      'falhou\n"x"') == (f'1970-01-01T00:00:00Z delete-device {ACCOUNT} demo - '
+                                         'system 12ms "falhou\\n\\"x\\""\n').encode()

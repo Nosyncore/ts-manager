@@ -5,6 +5,8 @@ Uso:
     tsm-entrypoint [run]    confere e prepara o estado, roda ``sshd -t``, o ``migrate`` e o
                             ``reconcile`` (contas SSH a partir do banco) e supervisiona o
                             sshd e o Manager
+    tsm-entrypoint sshd     prepara o estado (a config é opcional) e supervisiona só o sshd,
+                            com o relay do log (o Manager fica a cargo de quem o controla)
     tsm-entrypoint prepare  só confere e prepara o estado (a config é opcional)
 
 Estado em /srv/ts (diretório do host montado no contêiner). Nada é corrigido em silêncio:
@@ -13,6 +15,7 @@ conferido antes da primeira alteração, então uma recusa não deixa o estado p
 
     /srv/ts                         root:root, sem escrita de grupo e outros (recusa)
     manager/  projects/             tsm-manager:tsm-manager 0700 / 0755 (cria)
+    manager/logs/                   root:tsm-manager 0750 (cria; provision.log do helper)
     ssh/  etc/  tls/                root:root 0755 (cria)
     backups/                        root:root 0700 (cria; tsm-manager backup)
     etc/manager.json                root:tsm-manager 0640 (obrigatória no run)
@@ -41,17 +44,23 @@ SIGKILL depois do prazo) e o contêiner encerra com 1, para o systemd do host de
 fazer. SIGTERM ou SIGINT (``docker stop``, repassado pelo tini) é repassado aos dois, e a
 saída é 0.
 
+Log do sistema: no ``run`` e no ``sshd``, ``/dev/log`` (o socket de um syslog) é atendido
+por uma thread que repassa cada mensagem para a saída, com o UID das credenciais do kernel
+(``logger`` do helper, recusas do gate, ``sudo``); sem o socket, o contêiner sobe assim mesmo.
+
 Códigos: 0 parada pedida, 1 estado recusado ou processo encerrado, 2 uso inválido.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -78,7 +87,7 @@ UID_LIMITS = (1000, 60000)
 TEMPLATE_GROUPS = ("devices_group", "shared_group", "workspace_group", "manager_group")
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
-USAGE = "uso: tsm-entrypoint [run | prepare]\n"
+USAGE = "uso: tsm-entrypoint [run | sshd | prepare]\n"
 
 # (nome, usuário, grupo, modo) dos subdiretórios de /srv/ts
 DIRS = (
@@ -89,6 +98,10 @@ DIRS = (
     ("tls", "root", "root", 0o755),
     ("backups", "root", "root", 0o700),
 )
+# (pai, nome, usuário, grupo, modo) dos subdiretórios aninhados, criados depois dos de DIRS
+SUBDIRS = (("manager", "logs", "root", MANAGER_USER, 0o750),)
+LOG_SOCKET = "/dev/log"
+MAX_LOG_MESSAGE = 1024
 RESTORE_PREFIX = ".tsm-restore-"
 TLS_DIR = f"{ROOT}/tls"
 TLS_CERT = f"{TLS_DIR}/server.crt"
@@ -289,13 +302,123 @@ class System:
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
+    def time(self) -> float:
+        return time.time()
 
-# ---------------------------------------------------------------- estado
+    def log_socket(self, path: str):
+        """Socket de datagramas em ``path`` (o de um syslog), com as credenciais do kernel em
+        cada mensagem (``SO_PASSCRED``); um socket antigo é substituído."""
+        import socket
+        import stat as st
+        try:
+            if not st.S_ISSOCK(os.lstat(path).st_mode):
+                raise OSError(errno.EEXIST, "existe e não é socket", path)
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            sock.bind(path)
+            os.chmod(path, 0o666)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    def recv_log(self, sock) -> tuple[bytes, int | None]:
+        """Próxima mensagem e o UID de quem a enviou (``SCM_CREDENTIALS``)."""
+        import socket
+        import struct
+        data, ancillary, _flags, _addr = sock.recvmsg(4 * MAX_LOG_MESSAGE,
+                                                      socket.CMSG_SPACE(12))
+        uid = None
+        for level, kind, cdata in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS) and \
+                    len(cdata) >= 12:
+                uid = struct.unpack("iII", cdata[:12])[1]
+        return data, uid
+
+    def user_name(self, uid: int) -> str | None:
+        import pwd
+        try:
+            return pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return None
+
+    def start_thread(self, target: Callable[[], None]) -> None:
+        threading.Thread(target=target, name="tsm-log-relay", daemon=True).start()
+
+
+# ---------------------------------------------------------------- saída e log do sistema
+
+_OUT_LOCK = threading.Lock()  # as linhas do relay e as do entrypoint não se misturam
+_PRI_RE = re.compile(rb"<[0-9]{1,3}>")
+_RFC3164_TIME_RE = re.compile(rb"[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} ")
+
+
+def _emit(out, line: str) -> None:
+    with _OUT_LOCK:
+        out.write(line + "\n")
+        out.flush()
 
 
 def _say(out, line: str) -> None:
-    out.write(f"tsm-entrypoint: {line}\n")
-    out.flush()
+    _emit(out, f"tsm-entrypoint: {line}")
+
+
+def _escape(text: str) -> str:
+    return "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in text)
+
+
+def syslog_line(data: bytes, uid: int | None, user: str | None, now: float) -> str:
+    """Linha de uma mensagem do ``/dev/log``: hora UTC, UID das credenciais do kernel, nome
+    da conta e o texto (prioridade e data do RFC 3164 removidas, controle escapado)."""
+    msg = data[:MAX_LOG_MESSAGE]
+    for pattern in (_PRI_RE, _RFC3164_TIME_RE):
+        m = pattern.match(msg)
+        if m:
+            msg = msg[m.end():]
+    text = _escape(msg.decode("utf-8", "replace").rstrip("\n\x00"))
+    if len(data) > MAX_LOG_MESSAGE:
+        text += "…"
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    return f"{stamp} syslog uid={'-' if uid is None else uid} user={user or '-'} {text}"
+
+
+class LogRelay:
+    """``/dev/log`` do contêiner repassado para a saída (journald do host). O remetente vem
+    das credenciais do kernel: uma conta de dispositivo não se passa pelo helper."""
+
+    def __init__(self, sys_, out) -> None:
+        self.sys = sys_
+        self.out = out
+        self.sock = None
+
+    def start(self) -> bool:
+        try:
+            self.sock = self.sys.log_socket(LOG_SOCKET)
+        except OSError as exc:
+            _say(self.out, f"log do sistema indisponível em {LOG_SOCKET} "
+                           f"({exc.strerror or exc}); o contêiner segue sem ele")
+            return False
+        self.sys.start_thread(self.loop)
+        return True
+
+    def loop(self) -> None:
+        while True:
+            try:
+                data, uid = self.sys.recv_log(self.sock)
+            except OSError:
+                return
+            try:
+                user = self.sys.user_name(uid) if uid is not None else None
+                _emit(self.out, syslog_line(data, uid, user, self.sys.time()))
+            except Exception:  # o log nunca derruba o contêiner
+                continue
+
+
+# ---------------------------------------------------------------- estado
 
 
 def _ids(sys_, user: str, group: str) -> tuple[int, int]:
@@ -352,6 +475,40 @@ def create_dirs(sys_, root_fd: int, names: list[str], out) -> None:
             sys_.mkdir_at(root_fd, name, 0o700)
             sys_.set_mode_owner_at(root_fd, name, mode, uid, gid)
             _say(out, f"criado {ROOT}/{name} ({user}:{group} {mode:04o})")
+
+
+def check_subdirs(sys_, root_fd: int, missing_top: list[str]) -> list[tuple[str, str]]:
+    """Confere os subdiretórios aninhados (pelo descritor do pai, sem seguir links)."""
+    missing = []
+    for parent, name, user, group, mode in SUBDIRS:
+        uid, gid = _ids(sys_, user, group)
+        if parent in missing_top:
+            missing.append((parent, name))
+            continue
+        fd = sys_.open_subdir(root_fd, parent)
+        try:
+            st = sys_.lstat_at(fd, name)
+        finally:
+            sys_.close(fd)
+        if st is None:
+            missing.append((parent, name))
+        elif st != Stat("dir", uid, gid, mode):
+            raise Refused(f"{ROOT}/{parent}/{name}: esperado dir {user}:{group} ({uid}:{gid}) "
+                          f"{mode:04o}, encontrado {_describe(st)}")
+    return missing
+
+
+def create_subdirs(sys_, root_fd: int, missing: list[tuple[str, str]], out) -> None:
+    for parent, name, user, group, mode in SUBDIRS:
+        if (parent, name) in missing:
+            uid, gid = _ids(sys_, user, group)
+            fd = sys_.open_subdir(root_fd, parent)
+            try:
+                sys_.mkdir_at(fd, name, 0o700)
+                sys_.set_mode_owner_at(fd, name, mode, uid, gid)
+            finally:
+                sys_.close(fd)
+            _say(out, f"criado {ROOT}/{parent}/{name} ({user}:{group} {mode:04o})")
 
 
 def _public_key_fields(data: bytes, where: str) -> tuple[str, str]:
@@ -590,6 +747,7 @@ def prepare(sys_, out, *, require_config: bool) -> bool:
     try:
         check_no_partial_restore(sys_, root_fd)
         missing = check_dirs(sys_, root_fd)
+        missing_sub = check_subdirs(sys_, root_fd, missing)
         new_key = "ssh" in missing or check_host_key(sys_, root_fd)
         cfg = read_config(sys_, root_fd, required=require_config,
                           etc_exists="etc" not in missing)
@@ -598,6 +756,7 @@ def prepare(sys_, out, *, require_config: bool) -> bool:
         if tls_required(cfg):
             check_tls(sys_, root_fd, tls_exists="tls" not in missing)
         create_dirs(sys_, root_fd, missing, out)
+        create_subdirs(sys_, root_fd, missing_sub, out)
         if new_key:
             generate_host_key(sys_, root_fd, out)
     finally:
@@ -663,7 +822,9 @@ class Supervisor:
                 self._fail(f"{name} não iniciou ({exc.strerror}); encerrando")
                 break
         else:
-            _say(self.out, "sshd e Manager em execução")
+            names = [n for n, _, _ in children]
+            _say(self.out, ("sshd e Manager" if names == ["sshd", "manager"]
+                            else " e ".join(names)) + " em execução")
         while self.pids:
             got = self.sys.wait_child(block=self.deadline is None)
             if got is None:
@@ -700,6 +861,8 @@ def run(sys_, out) -> int:
     except OSError as exc:
         _say(out, f"estado não preparado: {_system_error(exc)}")
         return EXIT_FAIL
+    # antes do migrate e do reconcile: o sudo e o helper registram pelo /dev/log
+    LogRelay(sys_, out).start()
     try:
         code, _ = sys_.run([SSHD, "-t"])
         if code != 0:
@@ -723,17 +886,33 @@ def run(sys_, out) -> int:
     ])
 
 
+def _prepare_only(sys_, out) -> bool | None:
+    """Preparo com a config opcional; ``None`` se o estado foi recusado."""
+    try:
+        return prepare(sys_, out, require_config=False)
+    except Refused as exc:
+        _say(out, f"estado recusado: {exc}")
+    except OSError as exc:
+        _say(out, f"estado não preparado: {_system_error(exc)}")
+    return None
+
+
+def run_sshd(sys_, out) -> int:
+    """Só o sshd (com o relay do log), para quem controla o Manager à parte (testes)."""
+    if _prepare_only(sys_, out) is None:
+        return EXIT_FAIL
+    LogRelay(sys_, out).start()
+    return Supervisor(sys_, out).run([("sshd", [SSHD, "-D", "-e"], None)])
+
+
 def main(argv: list[str], sys_, out) -> int:
     if argv in ([], ["run"]):
         return run(sys_, out)
+    if argv == ["sshd"]:
+        return run_sshd(sys_, out)
     if argv == ["prepare"]:
-        try:
-            has_config = prepare(sys_, out, require_config=False)
-        except Refused as exc:
-            _say(out, f"estado recusado: {exc}")
-            return EXIT_FAIL
-        except OSError as exc:
-            _say(out, f"estado não preparado: {_system_error(exc)}")
+        has_config = _prepare_only(sys_, out)
+        if has_config is None:
             return EXIT_FAIL
         _say(out, "estado conferido" + ("" if has_config else " (sem config do Manager)"))
         return EXIT_OK

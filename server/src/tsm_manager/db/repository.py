@@ -12,7 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import astuple, dataclass, fields
 from typing import Any
 
@@ -150,8 +150,10 @@ def _assignments(values: dict[str, Any], allowed: set[str]) -> tuple[str, list[A
 class Tx:
     """Operações dentro de uma transação aberta."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection,
+                 note_audit: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.conn = conn
+        self._note_audit = note_audit
 
     # ------------------------------------------------------------ meta
 
@@ -364,6 +366,9 @@ class Tx:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (at, event, project_id, actor_user, actor_device,
              json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
+        if self._note_audit is not None:
+            self._note_audit({"event": event, "project": project_id, "user": actor_user,
+                              "device": actor_device, "fields": dict(fields)})
 
     # ------------------------------------------------------------ provisionamento
 
@@ -410,7 +415,7 @@ class Repository:
     @contextlib.contextmanager
     def write(self) -> Iterator[Tx]:
         with self.db.transaction() as conn:
-            yield Tx(conn)
+            yield Tx(conn, self.db.note_audit)
 
     @contextlib.contextmanager
     def read(self) -> Iterator[Tx]:

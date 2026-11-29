@@ -85,6 +85,9 @@ class FakeSystem:
     handler: object = None
     clock: float = 100.0
     next_pid: int = 41
+    log_error: OSError | None = None
+    datagrams: list = field(default_factory=list)  # (bytes, uid) para o relay
+    threads: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         for path in ("/", "/srv", "/srv/ts", "/etc", "/etc/tsm"):
@@ -279,6 +282,29 @@ class FakeSystem:
     def sleep(self, seconds: float) -> None:
         self.clock += seconds
 
+    # --------------------------------------------------------- log do sistema
+
+    def time(self) -> float:
+        return 1_796_000_000.0  # 2026-11-30T00:53:20Z
+
+    def log_socket(self, path: str):
+        self.calls.append(("log_socket", path))
+        if self.log_error is not None:
+            raise self.log_error
+        return "sock"
+
+    def recv_log(self, sock):
+        assert sock == "sock"
+        if not self.datagrams:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return self.datagrams.pop(0)
+
+    def user_name(self, uid: int):
+        return {0: "root", MGR: "tsm-manager", 20000: "tsm-d-0123456789ab"}.get(uid)
+
+    def start_thread(self, target) -> None:
+        self.threads.append(target)
+
 
 def layout(sys_: FakeSystem, *, config: dict | None = CONFIG, key: bool = True) -> FakeSystem:
     """Estado já preparado por uma subida anterior."""
@@ -286,6 +312,7 @@ def layout(sys_: FakeSystem, *, config: dict | None = CONFIG, key: bool = True) 
                             ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755),
                             ("backups", 0, 0o700)):
         sys_.nodes[f"/srv/ts/{name}"] = Node("dir", uid, uid, mode)
+    sys_.nodes["/srv/ts/manager/logs"] = Node("dir", 0, MGR, 0o750)
     if key:
         sys_.nodes[KEY] = Node("file", 0, 0, 0o600, PUB_LINE)
         sys_.nodes[KEY + ".pub"] = Node("file", 0, 0, 0o644, PUB_LINE + b" root@build\n")
@@ -337,6 +364,8 @@ def test_first_prepare_creates_the_layout_and_the_host_key():
                             ("backups", 0, 0o700)):
         path = f"/srv/ts/{name}"
         expected += [("mkdir", path, 0o700), ("chmod", path, mode), ("chown", path, uid, uid)]
+    logs = "/srv/ts/manager/logs"
+    expected += [("mkdir", logs, 0o700), ("chmod", logs, 0o750), ("chown", logs, 0, MGR)]
     expected += [("mkdir", tmp, 0o700),
                  ("chmod", f"{tmp}/ssh_host_ed25519_key", 0o600),
                  ("chown", f"{tmp}/ssh_host_ed25519_key", 0, 0),
@@ -620,7 +649,7 @@ def test_config_group_missing_from_the_image_is_refused():
     def getgrnam(name):
         calls.append(name)
         # os grupos dos diretórios existem; o da config, conferido depois, não
-        return None if len(calls) > len(E.DIRS) else real(name)
+        return None if len(calls) > len(E.DIRS) + len(E.SUBDIRS) else real(name)
 
     sys_.getgrnam = getgrnam
     assert "grupo ausente na imagem: tsm-manager" in refused(sys_)
@@ -937,3 +966,135 @@ def test_real_system_helpers(tmp_path):
     t = real.monotonic()
     real.sleep(0)
     assert real.monotonic() >= t
+
+
+# ---------------------------------------------------------------- manager/logs
+
+
+def test_logs_dir_missing_from_an_existing_layout_is_created_alone():
+    sys_ = ready()
+    del sys_.nodes["/srv/ts/manager/logs"]
+    out = io.StringIO()
+    E.prepare(sys_, out, require_config=True)
+    logs = "/srv/ts/manager/logs"
+    assert [c for c in sys_.changes if c[1] == logs] == [
+        ("mkdir", logs, 0o700), ("chmod", logs, 0o750), ("chown", logs, 0, MGR)]
+    assert "criado /srv/ts/manager/logs (root:tsm-manager 0750)" in out.getvalue()
+    assert sys_.fds == {}
+
+
+@pytest.mark.parametrize("node", [Node("dir", MGR, MGR, 0o750), Node("dir", 0, MGR, 0o770),
+                                  Node("dir", 0, 0, 0o750), Node("link"),
+                                  Node("file", 0, MGR, 0o640)])
+def test_logs_dir_with_other_owner_mode_or_type_is_refused(node):
+    sys_ = ready()
+    sys_.nodes["/srv/ts/manager/logs"] = node
+    assert "/srv/ts/manager/logs: esperado dir root:tsm-manager" in refused(sys_)
+
+
+# ---------------------------------------------------------------- relay do log
+
+
+T_LOG = "2026-11-30T00:53:20Z"
+
+
+@pytest.mark.parametrize(("data", "uid", "user", "expected"), [
+    (b"<13>Nov 29 19:19:44 tsm-provision: create-device tsm-d-000000000001 ok", 0, "root",
+     f"{T_LOG} syslog uid=0 user=root tsm-provision: create-device tsm-d-000000000001 ok"),
+    (b"<36>Nov  9 01:02:03 tsm-ssh-gate: recusado motivo=shell comando=-\n", 20000,
+     "tsm-d-0123456789ab",
+     f"{T_LOG} syslog uid=20000 user=tsm-d-0123456789ab tsm-ssh-gate: recusado motivo=shell "
+     "comando=-"),
+    (b"<13>tsm-provision: falso", 65534, None,
+     f"{T_LOG} syslog uid=65534 user=- tsm-provision: falso"),
+    (b"sem prioridade\x00", None, None, f"{T_LOG} syslog uid=- user=- sem prioridade"),
+    (b"<13>a\nb\x1b[31m\xff", 0, "root", f"{T_LOG} syslog uid=0 user=root a\\nb\\x1b[31m�"),
+])
+def test_syslog_line(data, uid, user, expected):
+    assert E.syslog_line(data, uid, user, 1_796_000_000.0) == expected
+
+
+def test_syslog_line_cuts_long_messages():
+    line = E.syslog_line(b"x" * 5000, 0, "root", 0.0)
+    assert line.endswith("x" * E.MAX_LOG_MESSAGE + "…")
+
+
+def test_relay_writes_each_message_with_the_kernel_uid_and_stops_on_socket_error():
+    sys_ = FakeSystem(datagrams=[(b"<13>tsm-provision: inspect-device - ok", 0),
+                                 (b"<13>tsm-provision: forjado pela conta", 20000),
+                                 (b"<85>sudo: tsm-manager : COMMAND=/x", MGR)])
+    out = io.StringIO()
+    relay = E.LogRelay(sys_, out)
+    assert relay.start() is True
+    assert sys_.calls == [("log_socket", "/dev/log")]
+    [loop] = sys_.threads
+    loop()  # termina no OSError do socket
+    assert out.getvalue().splitlines() == [
+        f"{T_LOG} syslog uid=0 user=root tsm-provision: inspect-device - ok",
+        f"{T_LOG} syslog uid=20000 user=tsm-d-0123456789ab tsm-provision: forjado pela conta",
+        f"{T_LOG} syslog uid={MGR} user=tsm-manager sudo: tsm-manager : COMMAND=/x"]
+
+
+def test_relay_skips_a_message_it_cannot_write():
+    sys_ = FakeSystem(datagrams=[(b"um", 0), (b"dois", 0)])
+    names = iter([RuntimeError("passwd ilegível"), "root"])
+
+    def user_name(_uid):
+        value = next(names)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    sys_.user_name = user_name
+    out = io.StringIO()
+    relay = E.LogRelay(sys_, out)
+    relay.start()
+    sys_.threads[0]()
+    assert out.getvalue() == f"{T_LOG} syslog uid=0 user=root dois\n"
+
+
+def test_relay_failure_does_not_stop_the_container():
+    sys_ = ready(log_error=PermissionError(errno.EACCES, "Permission denied"),
+                 events=[("signal", signal.SIGTERM)])
+    code, out = run(sys_)
+    assert code == 0
+    assert "log do sistema indisponível em /dev/log (Permission denied); o contêiner segue " \
+           "sem ele" in out
+    assert [c[1] for c in processes(sys_) if c[0] == "spawn"] == [SSHD_ARGV, SERVE_ARGV]
+
+
+def test_run_starts_the_relay_before_the_checks_and_the_children():
+    sys_ = ready(events=[("signal", signal.SIGTERM)])
+    run(sys_)
+    order = [c[0] if c[0] != "run" else c[1][0] for c in sys_.calls
+             if c[0] in ("log_socket", "run", "spawn") and not c[1][0].endswith("ssh-keygen")]
+    assert order[:2] == ["log_socket", "/usr/sbin/sshd"]
+    assert len(sys_.threads) == 1
+
+
+def test_sshd_mode_supervises_only_the_sshd_with_the_relay():
+    sys_ = layout(FakeSystem(events=[("exit", "sshd", 255)]), config=None)
+    out = io.StringIO()
+    code = E.main(["sshd"], sys_, out)
+    assert code == 1
+    assert processes(sys_) == [("spawn", SSHD_ARGV, None)]
+    assert ("log_socket", "/dev/log") in sys_.calls and len(sys_.threads) == 1
+    assert "tsm-entrypoint: sshd em execução" in out.getvalue()
+    assert "sshd saiu (código 255); encerrando" in out.getvalue()
+
+
+def test_sshd_mode_refused_state_starts_nothing():
+    sys_ = ready()
+    sys_.nodes["/srv/ts/manager"].mode = 0o777
+    out = io.StringIO()
+    assert E.main(["sshd"], sys_, out) == 1
+    assert processes(sys_) == [] and sys_.threads == []
+    assert "estado recusado: /srv/ts/manager" in out.getvalue()
+
+
+def test_real_log_socket_refuses_a_non_socket_path(tmp_path):
+    plain = tmp_path / "log"
+    plain.write_text("x")
+    with pytest.raises(OSError, match="não é socket"):
+        E.System().log_socket(str(plain))
+    assert plain.read_text() == "x"

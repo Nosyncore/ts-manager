@@ -15,6 +15,7 @@ sudo e do helper, recuperação, bloqueio, revogação com sessões ativas e a r
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import time
 
@@ -414,6 +415,10 @@ def test_revocation_stops_sessions_and_blocks_reconnection(box, pcs):
     code, out, err = beto.tsm("status", expect=None)
     print(f"tsm status do revogado: código {code}\n{out}{err}")
     world["status_after_revoke"] = (code, out, err)
+    # as sessões locais continuam listadas, com o aviso de identidade e o código 6
+    assert code == EXIT_IDENTITY, (out, err)
+    assert len(re.findall(r"^tsm-\S+-(?:up|down) ", out, re.M)) == 2, out
+    assert "Manager em identidade recusada" in out and "identidade recusada" in err
 
 
 def test_expired_account_refuses_even_with_the_key(box, pcs):

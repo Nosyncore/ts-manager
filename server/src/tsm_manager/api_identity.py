@@ -102,6 +102,13 @@ def op_view(op: ProvisioningOp) -> dict[str, Any]:
             "created_at": op.created_at}
 
 
+def _workspace_usage(manager: Manager, device_id: str) -> dict[str, Any] | None:
+    """Última medição do workspace do dispositivo (``None`` antes da primeira)."""
+    usage = getattr(manager, "usage", None)
+    found = usage.get(device_id) if usage is not None else None
+    return found.view() if found is not None else None
+
+
 def result_view(r: OpResult) -> dict[str, Any]:
     return {"device_id": r.device_id, "op": r.op_id, "action": r.action, "ssh": r.status,
             "error": r.error}
@@ -351,7 +358,8 @@ def identity_router(manager: Manager, gate: SessionGate, *,
         return {"devices": [
             {**device_view(v.device), "user": user_view(v.user),
              "pending_ops": [op_view(op) for op in v.pending_ops],
-             "ssh_revocation_pending": any(op.action == "disable" for op in v.pending_ops)}
+             "ssh_revocation_pending": any(op.action == "disable" for op in v.pending_ops),
+             "workspace": _workspace_usage(manager, v.device.id)}
             for v in accounts.list_devices(ctx, actor)]}
 
     @router.post("/admin/devices/{device_id}/revoke")

@@ -58,6 +58,7 @@ def _env(tmp_path: Path) -> dict[str, str]:
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "TSM_TEST_FAULTS": "1",  # a config do teste liga test_faults
     })
     return env
 

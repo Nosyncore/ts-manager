@@ -19,8 +19,9 @@ import pytest
 
 from tests.unit.client_fakes import SERVER_ID, TOKEN, HeaderAuth, ScriptedTransport
 from tsm_client.adapters.git import MergeOutcome
-from tsm_client.adapters.manager import ManagerClient, ManagerUnavailable
+from tsm_client.adapters.manager import ManagerClient, ManagerTlsRefused, ManagerUnavailable
 from tsm_client.collab import CollabService
+from tsm_client.login import IdentityPending, IdentityRefused
 from tsm_client.config import Config, ConfigError, ManagerSettings, MutagenSettings
 from tsm_client.paths import Endpoint
 from tsm_client.pulling import DELETE, MARKERS, MERGE, WRITE, CacheNotReady
@@ -742,6 +743,24 @@ def test_status_info(env):
     assert info["initialized"] and info["base_revision"] == 1 and info["local_changes"] == 1
     assert info["head"] == {"revision": 1, "commit": commit(1)}
     assert info["pending_publish"] is False and info["markers"] == []
+
+
+@pytest.mark.parametrize(("exc", "kind", "pending"), [
+    (IdentityRefused("dispositivo revogado"), "identity", False),
+    (IdentityPending("aguardando aprovação"), "identity", True),
+    (ManagerTlsRefused("certificado recusado"), "tls", False),
+])
+def test_status_info_keeps_the_local_state_when_the_manager_refuses(env, exc, kind, pending):
+    env.initialized()
+    env.write(SPELLS, b"mana = 99\n")
+
+    def refuse(*_a, **_k):
+        raise exc
+
+    env.svc.manager.project = refuse
+    info = env.svc.status_info()
+    assert info["base_revision"] == 1 and info["local_changes"] == 1 and info["head"] is None
+    assert info["manager_error"] == {"kind": kind, "pending": pending, "message": str(exc)}
 
 
 def test_status_info_without_manager(ready):

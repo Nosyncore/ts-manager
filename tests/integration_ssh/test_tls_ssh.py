@@ -21,6 +21,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -47,7 +48,8 @@ from tests.integration_ssh.conftest import (
     write_server_config,
 )
 from tests.integration_ssh.device_box import BoxManager, BoxPc, approve, bind
-from tsm_client.cli import EXIT_REFUSED
+from tsm_client.cli import EXIT_MUTAGEN, EXIT_REFUSED
+from tsm_client.home import Home
 from tsm_common.x509 import fingerprint, single_certificate
 from tsm_manager.config import default_openssl
 
@@ -219,7 +221,7 @@ def pcs(server, box, tmp_path_factory, mutagen_exe, ssh_dir) -> Iterator[dict[st
 # ---------------------------------------------------------------- uso pelo tsm
 
 
-def test_enroll_bind_publish_and_pull_over_https(box, pcs):
+def test_enroll_bind_publish_and_pull_over_https(server, box, pcs):
     admin, ana = pcs["admin"], pcs["ana"]
     ca = world["ca"]
     boot = json.loads(box.cli("bootstrap-admin", "--project", "demo", "--json").stdout)
@@ -241,8 +243,15 @@ def test_enroll_bind_publish_and_pull_over_https(box, pcs):
     assert "publicado: r2" in ana.tsm("publish", SPELLS, "-m", "mana")[1]
     admin.tsm("pull", "--wait", "300")
     assert b"mana = 21" in (admin.work / SPELLS).read_bytes()
+    since = box.now()
     report = admin.tsm("doctor", expect=None)[1]
     assert "ok  tls: TLSv1.3, 127.0.0.1, válido até" in report and "ok  health: ok" in report
+    binding = admin.json("whoami")["bindings"][0]["id"]
+    assert (f"ok  ssh {binding}: porta 127.0.0.1:{server.ports[22]} aberta, chave de host "
+            "confere") in report, report
+    assert f"ok  chave de host {binding}: igual à do Manager (1 chave(s))" in report, report
+    log = box.sshd_log(since)
+    assert "tsm-ssh-gate:" not in log  # a sonda não usa a chave nem chega ao gate
     print(f"\nbind de dois dispositivos por HTTPS: {world['bind_s']} s")
 
 
@@ -306,6 +315,36 @@ def test_renew_and_restart_keep_the_clients(server, box, pcs):
     assert b"mana = 22" in (admin.work / SPELLS).read_bytes()
     print(f"\nrenew + restart: de pé em {up_s:.1f} s, Mutagen reconectado em "
           f"{reconnect_s:.1f} s")
+
+
+def test_doctor_reports_ssh_failures_with_the_next_action(server, box, pcs):
+    admin = pcs["admin"]
+    binding = admin.json("whoami")["bindings"][0]["id"]
+    known = Home(admin.home).known_hosts
+    original = known.read_bytes()
+    other = box.c.sh("rm -f /tmp/outra-chave /tmp/outra-chave.pub && ssh-keygen -q -t ed25519 "
+                     "-N '' -f /tmp/outra-chave </dev/null >/dev/null && "
+                     "cut -d' ' -f1,2 /tmp/outra-chave.pub").stdout.strip()
+    assert other.startswith("ssh-ed25519 "), other
+    known.write_bytes(re.sub(rb"ssh-ed25519 \S+", other.encode(), original))
+    try:
+        code, out, _ = admin.tsm("doctor", expect=None)
+    finally:
+        known.write_bytes(original)
+    assert code == EXIT_MUTAGEN
+    assert (f"ERRO ssh {binding}: a chave de host do servidor não é a recebida do Manager: "
+            "atualize com 'tsm bind --project demo'") in out, out
+    docker("stop", "-t", "30", server.name, timeout=120)
+    try:
+        code, out, _ = admin.tsm("doctor", expect=None)
+    finally:
+        docker("start", server.name, timeout=120)
+        wait_server(server.name)
+    assert code == EXIT_MUTAGEN
+    assert re.search(rf"ERRO ssh {binding}: sem conexão SSH com 127\.0\.0\.1:{server.ports[22]}"
+                     r" \(Connection (refused|reset|closed)", out), out
+    assert f"ERRO chave de host {binding}: " in out, out
+    print(f"\ndoctor com a porta fechada:\n{out}")
 
 
 def test_capabilities_are_the_minimal_list(server):

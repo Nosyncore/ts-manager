@@ -86,6 +86,7 @@ class Toolkit:
     monotonic: Callable[[], float] = time.monotonic
     hostname: Callable[[], str] = socket.gethostname
     tls_probe: Callable[..., Any] | None = None  # handshake do doctor (None: o real)
+    ssh_run: Callable[..., Any] | None = None    # sonda SSH do doctor (None: o ssh real)
 
 
 def device_name_default(raw: str) -> str:

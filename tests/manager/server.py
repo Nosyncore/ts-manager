@@ -72,6 +72,8 @@ class Server:
             api = {"host": "127.0.0.1", "port": self.port,
                    "tls_cert": str(self.tls_dir / "server.crt"),
                    "tls_key": str(self.tls_dir / "server.key")}
+        # test_faults só vale com a variável no ambiente (a config é recusada sem ela)
+        self.env_extra = {"TSM_TEST_FAULTS": "1"} if test_faults else {}
         self.cfg = write_config(tmp, self.root, test_faults=test_faults, projects=projects,
                                 api=api)
         self.proc: subprocess.Popen | None = None
@@ -109,7 +111,7 @@ class Server:
     def cli(self, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
         r = subprocess.run([sys.executable, "-m", "tsm_manager", *args, "--config",
                             str(self.cfg)], capture_output=True, text=True, encoding="utf-8",
-                           timeout=300)
+                           timeout=300, env={**os.environ, **self.env_extra})
         assert r.returncode in ok, f"{args}: {r.returncode}\n{r.stdout}{r.stderr}"
         return r
 
@@ -125,7 +127,7 @@ class Server:
         self.cli("init-project", "--project", project, "--from", str(src))
 
     def start(self, faults: dict[str, Any] | None = None) -> None:
-        env = dict(os.environ)
+        env = {**os.environ, **self.env_extra}
         env.pop("TSM_MANAGER_FAULTS", None)
         if faults:
             env["TSM_MANAGER_FAULTS"] = json.dumps(faults)

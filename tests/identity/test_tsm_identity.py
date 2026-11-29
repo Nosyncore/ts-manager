@@ -164,6 +164,7 @@ def test_bind_init_publish_pull(srv, pcs):
     admin, dev = pcs("admin", 1), pcs("dev", 2)
     a = admin.json("bind", "--project", "demo", "--local", str(admin.work))
     d = dev.json("bind", "--project", "demo", "--local", str(dev.work))
+    world["dev_binding"] = d["binding"]
     assert a["transport"] == d["transport"] == "local" and a["binding"] != d["binding"]
     assert (dev.work / SPELLS).is_file() and (admin.work / SPELLS).is_file()
 
@@ -220,6 +221,11 @@ def test_revocation_exit_code(srv, pcs):
     assert code == EXIT_IDENTITY and "identidade recusada" in err
     assert dev.tsm("whoami", expect=None)[0] == EXIT_IDENTITY
     assert (Home(dev.home).refused_file).is_file()
+    # o tsm status do revogado ainda lista as sessões locais, com o aviso e o código 6
+    code, out, err = dev.tsm("status", expect=None)
+    assert code == EXIT_IDENTITY and "identidade recusada" in err
+    assert out.count(f"tsm-{world['dev_binding']}-") == 2, out
+    assert "Manager em identidade recusada" in out
 
 
 # ---------------------------------------------------------------- config SSH lida pelo ssh

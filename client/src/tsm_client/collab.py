@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from tsm_client.adapters.git import ClientGit
-from tsm_client.adapters.manager import ManagerClient, ManagerUnavailable, Response
+from tsm_client.adapters.manager import (
+    ManagerClient,
+    ManagerTlsRefused,
+    ManagerUnavailable,
+    Response,
+)
 from tsm_client.changes import (
     DELETED,
     LocalChange,
@@ -32,6 +37,7 @@ from tsm_client.changes import (
     select,
 )
 from tsm_client.config import Config, ConfigError, verify_project_folder
+from tsm_client.login import IdentityPending, IdentityRefused
 from tsm_client.pulling import (
     DELETE,
     MARKERS,
@@ -514,6 +520,12 @@ class CollabService:
             info["head"] = resp.body.get("head") if resp.ok else None
         except ManagerUnavailable:
             info["head"] = None
+        except (IdentityRefused, IdentityPending, ManagerTlsRefused) as exc:
+            # o estado local continua valendo; quem chama decide o código (6 ou 3)
+            info["head"] = None
+            info["manager_error"] = {
+                "kind": "tls" if isinstance(exc, ManagerTlsRefused) else "identity",
+                "pending": isinstance(exc, IdentityPending), "message": str(exc)}
         return info
 
 
