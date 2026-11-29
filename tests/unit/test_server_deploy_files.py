@@ -79,6 +79,10 @@ def test_manager_model_matches_the_image():
         f"{ENTRYPOINT.ROOT}/ssh/{ENTRYPOINT.HOST_KEY}.pub"]
     assert model["ssh"]["devices_group"] == template["devices_group"]
     assert model["ssh"]["port"] == 2222
+    # API por TLS em todas as interfaces do contêiner, nos caminhos que o entrypoint confere
+    assert model["api"] == {"host": "0.0.0.0", "port": 8443, "tls_cert": ENTRYPOINT.TLS_CERT,
+                            "tls_key": ENTRYPOINT.TLS_KEY}
+    assert ENTRYPOINT.tls_required(model) is True
     assert [p["id"] for p in model["projects"]] == ["demo"]
     # a config do Manager gera a do helper sem recusa
     data = ENTRYPOINT.provision_for(model, template, frozenset({19000, 19001, 19002, 19003}))
@@ -129,6 +133,9 @@ def test_dockerfile_installs_the_repository_pieces():
     assert targets["deploy/server/provision.json"] == ENTRYPOINT.PROVISION_TEMPLATE
     assert targets["deploy/server/tsm-entrypoint"] == "/usr/local/sbin/tsm-entrypoint"
     assert 'ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/sbin/tsm-entrypoint"]' in text
+    assert re.search(r"^EXPOSE 22 8443$", text, re.M)
+    # o openssl do tsm-manager tls vem com o ca-certificates (dependência do pacote)
+    assert "ca-certificates" in text
     assert "--require-hashes" in text and "sha256sum -c" in text
     for name, gid in FIXED_IDS.items():
         assert f"groupadd -g {gid} {name}" in text, name

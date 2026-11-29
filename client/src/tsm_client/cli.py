@@ -28,6 +28,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, TextIO
 
 from tsm_client import __version__
@@ -155,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     usr.add_parser("unblock").add_argument("id")
 
     # ------------------------------------------------------------ transporte
-    sub.add_parser("doctor", help="verifica Mutagen, ssh e daemon")
+    sub.add_parser("doctor", help="verifica Mutagen, ssh, daemon e o Manager (TLS)")
     sub.add_parser("up", help="cria ou retoma as sessões (idempotente)")
     st = sub.add_parser("status", help="estado das sessões e do vínculo")
     st.add_argument("--json", action="store_true", help="saída em JSON")
@@ -457,11 +458,28 @@ def _run_collab(args: argparse.Namespace, collab: CollabService, out: TextIO,
     return EXIT_OK
 
 
+def _manager_report(home: Home, toolkit: Toolkit) -> list[tuple[str, str, bool]]:
+    """Linhas do Manager no doctor (só com o dispositivo cadastrado neste ``<home>``)."""
+    from tsm_client.adapters.manager import ManagerClient
+    from tsm_client.manager_check import manager_lines, probe_tls
+
+    if not home.config_path.is_file():
+        return []
+    hc = read_home_config(home)
+    ca = Path(hc.ca_file) if hc.ca_file else None
+    client = ManagerClient(hc.manager_url, transport=toolkit.transport, ca_file=ca, timeout=10)
+    return manager_lines(hc.manager_url, ca, client, probe=toolkit.tls_probe or probe_tls)
+
+
 def _run_transport(args: argparse.Namespace, cfg: Config, service: TransportService,
-                   collab_factory: CollabFactory, out: TextIO, err: TextIO) -> int:
+                   collab_factory: CollabFactory, out: TextIO, err: TextIO, *,
+                   home: Home | None = None, toolkit: Toolkit | None = None) -> int:
     match args.command:
         case "doctor":
             report = service.doctor()
+            if home is not None and toolkit is not None:
+                for line in _manager_report(home, toolkit):
+                    report.add(*line)
             for label, value, ok in report.lines:
                 out.write(f"{'ok ' if ok else 'ERRO'} {label}: {value}\n")
             return EXIT_OK if report.ok else EXIT_MUTAGEN
@@ -510,6 +528,8 @@ def _print_enroll(out: TextIO, res: Any, as_json: bool) -> None:
     out.write(f"dispositivo {res.device_id} ({state})\n")
     out.write(f"fingerprint: {res.fingerprint}\n")
     out.write(f"servidor: {res.server_id}\n")
+    if res.ca_fingerprint:
+        out.write(f"CA do Manager: {res.ca_fingerprint} (confira com o administrador)\n")
     if res.status != "active":
         out.write("peça a aprovação conferindo o fingerprint acima:\n"
                   f"  tsm admin requests approve {res.device_id} --fingerprint "
@@ -698,7 +718,8 @@ def run(argv: Sequence[str], *, config: Config | None = None,
         service = service_factory(cfg)
         if args.command in COLLAB_COMMANDS:
             return _run_collab(args, collab_factory(cfg, service), out, err)
-        return _run_transport(args, cfg, service, collab_factory, out, err)
+        return _run_transport(args, cfg, service, collab_factory, out, err,
+                              home=None if config is not None else home, toolkit=toolkit)
     except (IdentityRefused, IdentityPending) as exc:
         err.write(f"tsm: {exc}\n")
         return EXIT_IDENTITY

@@ -5,8 +5,9 @@
 - Autorização pela matriz de ``identity.authz``; nas rotas ``/admin`` o domínio reconfere
   o admin.
 - Rate limit nas três rotas públicas de ``/auth`` (classe ``auth``); falha = qualquer recusa
-  de cadastro ou de verificação. A chave é o endereço do par da conexão: nenhum cabeçalho é
-  considerado (a API só escuta em loopback). As recusas são auditadas de forma agregada.
+  de cadastro ou de verificação. A chave é o endereço do par da conexão TCP: nenhum cabeçalho
+  é considerado (o ``serve`` desliga os cabeçalhos de proxy do ``uvicorn``). As recusas são
+  auditadas de forma agregada.
 - Uma falha do helper depois de o banco já ter mudado (revogar, bloquear, desbloquear) não é
   erro HTTP: o estado já vale na API, e a resposta traz ``ssh: pending`` até o ``recover``.
 """

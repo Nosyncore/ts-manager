@@ -62,7 +62,8 @@ from tsm_client.paths import PathError, canonical_local
 from tsm_client.sessions import SessionRuleError, build_specs, validate_specs
 from tsm_client.sshconfig import Connection, parse_connection, write_ssh_files
 from tsm_common import protocol as P
-from tsm_common.fsutil import atomic_write_json
+from tsm_common.fsutil import atomic_write_bytes, atomic_write_json
+from tsm_common.x509 import CertificateFileError, fingerprint, single_certificate
 
 WAIT_INTERVAL_S = 5.0
 MAX_NAME = 64
@@ -84,6 +85,7 @@ class Toolkit:
     sleep: Callable[[float], None] = time.sleep
     monotonic: Callable[[], float] = time.monotonic
     hostname: Callable[[], str] = socket.gethostname
+    tls_probe: Callable[..., Any] | None = None  # handshake do doctor (None: o real)
 
 
 def device_name_default(raw: str) -> str:
@@ -103,6 +105,7 @@ class EnrollResult:
     recovered: bool
     key_created: bool
     approved: bool = False
+    ca_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
@@ -152,18 +155,25 @@ class Identity:
                device_name: str | None = None, ca_file: str | None = None,
                wait: float | None = None) -> EnrollResult:
         url = check_url(manager_url)
-        ca = None
+        ca_pem = None
         if ca_file:
             ca_path = Path(ca_file)
             if not ca_path.is_absolute() or not ca_path.is_file():
                 raise ConfigError(f"--ca-file precisa ser um arquivo com caminho absoluto: "
                                   f"{ca_file}")
-            ca = str(ca_path)
+            try:
+                ca_pem = single_certificate(ca_path.read_bytes())
+            except (OSError, CertificateFileError) as exc:
+                raise ConfigError(f"--ca-file {ca_file}: {exc}") from exc
         if self.home.config_path.exists():
             hc = read_home_config(self.home)
             raise RefusedError(f"já há um dispositivo cadastrado em {self.home.root} "
                                f"({hc.device_id}); use outro --home")
         prepare_home(self.home, self.tk.acl)
+        ca = None
+        if ca_pem is not None:  # cópia no <home>: o arquivo recebido pode sumir depois
+            atomic_write_bytes(self.home.ca_file, ca_pem.encode("ascii"))
+            ca = str(self.home.ca_file)
         keygen = self.keygen()
         key, created = ensure_device_key(self.home, keygen, self.tk.acl)
         signer = ChallengeSigner(keygen, key)
@@ -201,7 +211,8 @@ class Identity:
         write_home_config(self.home, hc)
         self.store().clear_refused()
         result = EnrollResult(device_id, key.fingerprint, server_id, status, user_id,
-                              project_id, recovered, created)
+                              project_id, recovered, created,
+                              ca_fingerprint=fingerprint(ca_pem) if ca_pem else None)
         if wait is not None:
             result.status = self.wait_approval(hc, wait)
             result.approved = result.status == "active"

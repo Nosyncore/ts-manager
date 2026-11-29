@@ -49,6 +49,11 @@ class Home:
         return self.root / "config.json"
 
     @property
+    def ca_file(self) -> Path:
+        """Cópia do certificado da CA do Manager feita no ``enroll --ca-file``."""
+        return self.root / "manager-ca.crt"
+
+    @property
     def config_lock(self) -> Path:
         return self.root / "config.lock"
 

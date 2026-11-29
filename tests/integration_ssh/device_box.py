@@ -69,8 +69,10 @@ class BoxManager:
     # ------------------------------------------------------------ config e CLI
 
     def config(self, **provisioner: Any) -> dict[str, Any]:
-        """O modelo de produção (``deploy/server/manager.json``) com o endereço SSH do teste."""
+        """O modelo de produção (``deploy/server/manager.json``) com o endereço SSH do teste,
+        sem ``api``: a API fica em HTTP no loopback do contêiner, com os relays ``socat``."""
         data = json.loads((SERVER_CONTEXT / "manager.json").read_text("utf-8"))
+        data.pop("api", None)
         data["provisioner"].update(provisioner)
         data["ssh"].update({"host": "127.0.0.1", "port": self.c.port})
         return data

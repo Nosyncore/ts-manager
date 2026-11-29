@@ -241,18 +241,22 @@ def test_bootstrap_ttl_is_validated(cli):
 def test_serve_v2_prepares_and_stops_maintenance(cli, monkeypatch):
     calls = {}
 
-    def fake_run(app, **kw):  # o Manager fecha o banco quando o serve termina
-        with TestClient(app) as client:
+    def fake_run(server):  # o Manager fecha o banco quando o serve termina
+        cfg = server.config
+        with TestClient(cfg.app) as client:
             calls["status"] = client.post("/auth/challenge", json={
                 "purpose": "login", "fingerprint": fingerprint(1)}).status_code
-        calls.update(kw)
+        calls.update(host=cfg.host, port=cfg.port, proxy_headers=cfg.proxy_headers,
+                     server_header=cfg.server_header, ssl=cfg.ssl)
 
     monkeypatch.setattr("tsm_manager.adapters.sshsig.SshKeygenVerifier.self_check",
                         lambda self: None)
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    monkeypatch.setattr("uvicorn.Server.run", fake_run)
     code, out, _ = cli.run("serve", "--port", "18740")
     assert code == EXIT_OK and calls["port"] == 18740 and calls["host"] == "127.0.0.1"
     assert "provisionador local" in out and calls["status"] == 200
+    assert calls["proxy_headers"] is False and calls["server_header"] is False
+    assert calls["ssl"] is None and "API em http://127.0.0.1:18740\n" in out
 
 
 def test_serve_v2_refuses_unusable_verifier(cli):

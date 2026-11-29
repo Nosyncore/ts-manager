@@ -1,28 +1,37 @@
 """CLI ``tsm-manager`` (no servidor).
 
-Comandos: ``migrate``, ``init-project``, ``serve``, ``recover``, ``reconcile``, ``verify`` e
-os de identidade (``bootstrap-admin``, ``invites``, ``requests``, ``users``, ``devices``; ver
+Comandos: ``migrate``, ``init-project``, ``serve``, ``recover``, ``reconcile``, ``verify``,
+``tls`` (``init``, ``renew``, ``status``: CA privada e certificado do servidor) e os de
+identidade (``bootstrap-admin``, ``invites``, ``requests``, ``users``, ``devices``; ver
 ``cli_identity``).
+
+``serve`` escuta no endereço de ``api`` na config (``--host``/``--port`` têm precedência);
+fora do loopback, só com TLS.
 
 ``serve``, ``init-project``, ``recover``, ``reconcile``, ``verify`` e os de identidade recusam
 banco ausente ou desatualizado: o banco é criado e atualizado só pelo ``migrate``.
 
 Códigos de saída: 0 sucesso; 1 falha ou recusa; 2 config/uso inválido; 3 concluído com
 pendências (``verify`` com problemas, ``reconcile`` com dispositivo recusado, operação de
-provisionamento pendente, ``migrate --status`` com banco ausente ou migrations pendentes).
+provisionamento pendente, ``migrate --status`` com banco ausente ou migrations pendentes,
+``tls`` com arquivo existente ou problema no certificado).
 """
 
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
 from tsm_manager import __version__, cli_identity
-from tsm_manager.config import ManagerConfig, ManagerConfigError, load_manager_config
+from tsm_manager.config import (  # noqa: F401 - is_loopback reexportado
+    ManagerConfig,
+    ManagerConfigError,
+    is_loopback,
+    load_manager_config,
+)
 from tsm_manager.db import Database, MigrationError, require_current, schema_status, server_id
 from tsm_manager.db import upgrade as db_upgrade
 from tsm_manager.identity.base import IdentityError
@@ -30,15 +39,6 @@ from tsm_manager.project import ProjectError
 from tsm_manager.startup import StartupError
 
 EXIT_OK, EXIT_FAIL, EXIT_CONFIG, EXIT_PROBLEMS = 0, 1, 2, 3
-
-
-def is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def _with_config(p: argparse.ArgumentParser) -> None:
@@ -56,10 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
     _with_config(ip)
     ip.add_argument("--project", required=True)
     ip.add_argument("--from", dest="source", required=True, help="diretório da revisão r1")
-    sv = sub.add_parser("serve", help="sobe a API (só loopback)")
+    sv = sub.add_parser("serve", help="sobe a API (fora do loopback, só com TLS)")
     _with_config(sv)
-    sv.add_argument("--host", default="127.0.0.1")
-    sv.add_argument("--port", type=int, default=8740)
+    sv.add_argument("--host", default=None, help="padrão: api.host (127.0.0.1)")
+    sv.add_argument("--port", type=int, default=None, help="padrão: api.port (8740)")
     rc = sub.add_parser("recover", help="conclui operações do diário e de provisionamento")
     _with_config(rc)
     rn = sub.add_parser("reconcile", help="recria ou confere as contas SSH a partir do banco")
@@ -67,6 +67,17 @@ def build_parser() -> argparse.ArgumentParser:
     vf = sub.add_parser("verify", help="confere shared, revision.json, vínculos, diário e "
                                        "contas")
     _with_config(vf)
+    tl = sub.add_parser("tls", help="CA privada e certificado do servidor")
+    tsub = tl.add_subparsers(dest="tls_command", required=True, metavar="ação")
+    for name, text in (("init", "gera a CA e o certificado do servidor"),
+                       ("renew", "certificado novo do servidor com a mesma CA"),
+                       ("status", "mostra e confere CA e certificado")):
+        tp = tsub.add_parser(name, help=text)
+        _with_config(tp)
+        if name != "status":
+            tp.add_argument("--ip", action="append", default=[], help="IP no SAN (repetível)")
+            tp.add_argument("--dns", action="append", default=[],
+                            help="nome no SAN (repetível)")
     cli_identity.add_commands(sub, _with_config)
     return p
 
@@ -81,15 +92,22 @@ def run(argv: Sequence[str], out: TextIO | None = None, err: TextIO | None = Non
         return EXIT_CONFIG
     if args.command == "migrate":
         return _migrate(cfg, args.status, out, err)
+    if args.command == "tls":
+        return _tls(cfg, args, out, err)
+    listen = None
     if args.command == "serve":
-        if not is_loopback(args.host):
-            err.write("tsm-manager: a API só escuta em loopback\n")
-            return EXIT_CONFIG
+        from tsm_manager.serving import ListenError, load_tls, resolve_listen
         from tsm_manager.startup import check_process_groups
 
         try:
+            listen = resolve_listen(cfg.api, args.host, args.port)
+        except ListenError as exc:
+            err.write(f"tsm-manager: {exc}\n")
+            return EXIT_CONFIG
+        try:
+            load_tls(listen)
             check_process_groups(cfg)
-        except StartupError as exc:
+        except (ListenError, StartupError) as exc:
             err.write(f"tsm-manager: {exc}\n")
             return EXIT_FAIL
 
@@ -114,7 +132,7 @@ def run(argv: Sequence[str], out: TextIO | None = None, err: TextIO | None = Non
             case "verify":
                 return _verify(manager, out)
             case "serve":
-                return _serve(manager, args, out)
+                return _serve(manager, listen, out)
             case _:
                 return cli_identity.run(args, manager, out)
     except ProjectError as exc:
@@ -183,10 +201,44 @@ def _verify(manager, out: TextIO) -> int:
     return EXIT_PROBLEMS if problems else EXIT_OK
 
 
-def _serve(manager, args: argparse.Namespace, out: TextIO) -> int:
-    import uvicorn
+def _tls(cfg: ManagerConfig, args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    from tsm_manager import tls
 
+    try:
+        if args.tls_command == "status":
+            st = tls.status(cfg)
+            for line in st.lines:
+                out.write(line + "\n")
+            for line in st.warnings:
+                out.write(f"aviso: {line}\n")
+            for line in st.problems:
+                out.write(f"problema: {line}\n")
+            out.write("tls: ok\n" if not st.problems else "")
+            return EXIT_PROBLEMS if st.problems else EXIT_OK
+        san = tls.San.parse(args.ip, args.dns) if args.ip or args.dns else None
+        if args.tls_command == "init":
+            if san is None:
+                raise tls.TlsError(tls.EXIT_USAGE, "informe ao menos um --ip ou --dns")
+            issued = tls.init(cfg, san)
+            out.write(f"CA criada em {cfg.api.tls_dir} (chave em ca/; guarde uma cópia fora "
+                      "do servidor)\n")
+        else:
+            issued = tls.renew(cfg, san)
+            out.write("certificado do servidor renovado; reinicie o serviço para carregá-lo\n")
+    except tls.TlsError as exc:
+        err.write(f"tsm-manager: {exc}\n")
+        return exc.code
+    except OSError as exc:
+        err.write(f"tsm-manager: tls: {exc}\n")
+        return EXIT_FAIL
+    out.write(f"servidor: {issued.san.describe()}, válido até {issued.not_after}\n")
+    out.write(f"CA fingerprint: {issued.ca_fingerprint}\n")
+    return EXIT_OK
+
+
+def _serve(manager, listen, out: TextIO) -> int:
     from tsm_manager.api import create_app
+    from tsm_manager.serving import build_server
 
     def log(line: str) -> None:
         out.write(line + "\n")
@@ -195,11 +247,12 @@ def _serve(manager, args: argparse.Namespace, out: TextIO) -> int:
     from tsm_manager.startup import prepare_identity
 
     maintenance = prepare_identity(manager, log=log)
+    server = build_server(create_app(manager), listen)
+    log(f"API em {listen.url}" + (" (TLS)" if listen.tls else ""))
     maintenance.start()
     out.flush()
     try:
-        uvicorn.run(create_app(manager), host=args.host, port=args.port, log_level="warning",
-                    access_log=False)
+        server.run()
     finally:
         maintenance.stop()
     return EXIT_OK

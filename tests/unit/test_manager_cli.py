@@ -95,7 +95,7 @@ def test_commands_with_current_database(cfg):
                                "--from", ".")
     assert code == EXIT_CONFIG and "desconhecido" in err
     code, _, err = tsm_manager("serve", "--config", str(cfg), "--host", "0.0.0.0")
-    assert code == EXIT_CONFIG and "loopback" in err
+    assert code == EXIT_CONFIG and "com TLS" in err
 
 
 def test_invalid_config(tmp_path):

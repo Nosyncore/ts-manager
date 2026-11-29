@@ -2,7 +2,8 @@
 
 Cada teste sobe contêineres próprios, com o entrypoint completo (``tini`` como PID 1,
 preparo de ``/srv/ts``, ``migrate``, sshd e Manager supervisionados) e a lista mínima de
-capacidades; o volume recebe só a config do operador (modelo ``deploy/server/manager.json``).
+capacidades; o volume recebe a config do operador (modelo ``deploy/server/manager.json``, API
+por TLS) e o certificado gerado como no procedimento (``tsm-manager tls init`` como root).
 Conferem-se o conteúdo da imagem, o estado criado na primeira subida, a chave de host e o
 ``server_id`` preservados ao recriar o contêiner, as recusas de estado inválido (sem
 alterar nada) e o encerramento do contêiner quando um dos processos sai ou quando a
@@ -52,6 +53,12 @@ STATE = {
     "/srv/ts/projects": "tsm-manager:tsm-manager 755 directory",
     "/srv/ts/ssh": "root:root 755 directory",
     "/srv/ts/etc": "root:root 755 directory",
+    "/srv/ts/tls": "root:root 755 directory",
+    "/srv/ts/tls/ca": "root:root 700 directory",
+    "/srv/ts/tls/ca/ca.key": "root:root 600 regular file",
+    "/srv/ts/tls/ca.crt": "root:root 644 regular file",
+    "/srv/ts/tls/server.crt": "root:root 644 regular file",
+    "/srv/ts/tls/server.key": "root:tsm-manager 640 regular file",
     SERVER_CONFIG: "root:tsm-manager 640 regular file",
     KEY: "root:root 600 regular file",
     KEY + ".pub": "root:root 644 regular file",
@@ -269,6 +276,12 @@ BAD_STATES = {
     "chave-sem-publica": (f"rm {KEY}.pub", "chave de host incompleta"),
     "par-que-nao-confere": (f"ssh-keygen -q -t ed25519 -N '' -f /tmp/k && "
                             f"cp /tmp/k.pub {KEY}.pub", "não corresponde à chave privada"),
+    "tls-sem-certificado": ("rm /srv/ts/tls/server.crt",
+                            "/srv/ts/tls/server.crt ausente; gere com 'tsm-manager tls init"),
+    "chave-tls-legivel-por-todos": ("chmod 0644 /srv/ts/tls/server.key",
+                                    "/srv/ts/tls/server.key: esperado file root:tsm-manager"),
+    "tls-de-outro-dono": ("chown tsm-manager /srv/ts/tls",
+                          "/srv/ts/tls: esperado dir root:root"),
     "banco-corrompido": ("printf lixo > /srv/ts/manager/manager.db && "
                          "chown tsm-manager:tsm-manager /srv/ts/manager/manager.db",
                          "migrate falhou"),

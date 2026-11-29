@@ -11,6 +11,8 @@ resultados normais e voltam como ``Response``; só falhas de rede viram exceçã
   que pode pedir uma repetição da requisição. A repetição reenvia exatamente o mesmo corpo.
   Sem ``auth``, só as rotas públicas (desafio, cadastro, verificação) servem.
 - 429 vira ``RateLimited`` (repita depois).
+- Certificado recusado (CA errada, vencido, outro IP) ou TLS que não se completa viram
+  ``ManagerTlsRefused``, uma recusa: repetir não resolve, e nada foi enviado ao Manager.
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
+from tsm_client.errors import RefusedError
+from tsm_common.x509 import CertificateFileError, fingerprint, single_certificate
+
 
 class ManagerUnavailable(ConnectionError):
     """Manager inacessível (rede, processo parado, timeout)."""
@@ -38,6 +43,34 @@ class RateLimited(ManagerUnavailable):
         wait = f" em {retry_after} s" if retry_after else " mais tarde"
         super().__init__(f"Manager ocupado com tentativas de autenticação: repita{wait}")
         self.retry_after = retry_after
+
+
+class ManagerTlsRefused(RefusedError):
+    """Certificado do Manager recusado ou TLS não completado: nenhuma requisição saiu."""
+
+
+def ca_description(ca_file: Path | None) -> str:
+    """Arquivo de CA e fingerprint, para a conferência fora de banda."""
+    if ca_file is None:
+        return "CAs do sistema"
+    try:
+        return f"{ca_file}, {fingerprint(single_certificate(Path(ca_file).read_bytes()))}"
+    except (OSError, CertificateFileError):
+        return f"{ca_file} (ilegível)"
+
+
+def tls_refusal(url: str, exc: ssl.SSLError, ca_file: Path | None) -> ManagerTlsRefused:
+    """Mensagem com o motivo do OpenSSL e a ação seguinte."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        reason = getattr(exc, "verify_message", None) or getattr(exc, "reason", None) or str(exc)
+        hint = ("confira o fingerprint da CA com o administrador (tsm-manager tls status no "
+                "servidor)" if ca_file is not None else
+                "o Manager usa uma CA privada: cadastre com --ca-file <ca.crt>")
+        return ManagerTlsRefused(f"certificado do Manager em {url} recusado: {reason} "
+                                 f"(CA: {ca_description(ca_file)}); {hint}")
+    reason = getattr(exc, "reason", None) or str(exc)
+    return ManagerTlsRefused(f"o endereço {url} não completou o TLS ({reason}); confira o "
+                             "endereço e a porta do Manager")
 
 
 class ManagerProtocolError(RuntimeError):
@@ -149,6 +182,7 @@ class ManagerClient:
         self.url = check_url(url)
         self.auth: Auth | None = auth
         self.timeout = timeout
+        self.ca_file = ca_file
         self.transport: Transport = transport or UrllibTransport(ca_file=ca_file)
 
     # ------------------------------------------------------------ base
@@ -163,8 +197,12 @@ class ManagerClient:
         try:
             status, resp_headers, raw = self.transport(method, self.url + path, headers, data,
                                                        timeout or self.timeout)
+        except ssl.SSLError as exc:
+            raise tls_refusal(self.url, exc, self.ca_file) from exc
         except (TimeoutError, urllib.error.URLError, ConnectionError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
+            if isinstance(reason, ssl.SSLError):
+                raise tls_refusal(self.url, reason, self.ca_file) from exc
             raise ManagerUnavailable(f"Manager inacessível em {self.url}: {reason}") from exc
         if 300 <= status < 400:
             raise ManagerProtocolError(f"o Manager respondeu com redirecionamento (HTTP "

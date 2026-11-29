@@ -278,7 +278,7 @@ class FakeSystem:
 def layout(sys_: FakeSystem, *, config: dict | None = CONFIG, key: bool = True) -> FakeSystem:
     """Estado já preparado por uma subida anterior."""
     for name, uid, mode in (("manager", MGR, 0o700), ("projects", MGR, 0o755),
-                            ("ssh", 0, 0o755), ("etc", 0, 0o755)):
+                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755)):
         sys_.nodes[f"/srv/ts/{name}"] = Node("dir", uid, uid, mode)
     if key:
         sys_.nodes[KEY] = Node("file", 0, 0, 0o600, PUB_LINE)
@@ -327,7 +327,7 @@ def test_first_prepare_creates_the_layout_and_the_host_key():
     tmp = "/srv/ts/ssh/.host-key.tmp"
     expected = []
     for name, uid, mode in (("manager", MGR, 0o700), ("projects", MGR, 0o755),
-                            ("ssh", 0, 0o755), ("etc", 0, 0o755)):
+                            ("ssh", 0, 0o755), ("etc", 0, 0o755), ("tls", 0, 0o755)):
         path = f"/srv/ts/{name}"
         expected += [("mkdir", path, 0o700), ("chmod", path, mode), ("chown", path, uid, uid)]
     expected += [("mkdir", tmp, 0o700),
@@ -591,7 +591,7 @@ def test_config_group_missing_from_the_image_is_refused():
     def getgrnam(name):
         calls.append(name)
         # os grupos dos diretórios existem; o da config, conferido depois, não
-        return None if len(calls) > 4 else real(name)
+        return None if len(calls) > len(E.DIRS) else real(name)
 
     sys_.getgrnam = getgrnam
     assert "grupo ausente na imagem: tsm-manager" in refused(sys_)
@@ -600,6 +600,113 @@ def test_config_group_missing_from_the_image_is_refused():
 def test_must_run_as_root():
     sys_ = ready(euid=19000)
     assert refused(sys_) == "precisa rodar como root"
+
+
+
+# ---------------------------------------------------------------- TLS
+
+TLS_CONFIG = {**CONFIG, "api": {"host": "0.0.0.0", "port": 8443,
+                                "tls_cert": "/srv/ts/tls/server.crt",
+                                "tls_key": "/srv/ts/tls/server.key"}}
+
+
+def with_tls(*, ca_dir: bool = True, ca_key: bool = True) -> FakeSystem:
+    sys_ = layout(FakeSystem(), config=TLS_CONFIG)
+    sys_.nodes["/srv/ts/tls/server.crt"] = Node("file", 0, 0, 0o644, b"cert")
+    sys_.nodes["/srv/ts/tls/server.key"] = Node("file", 0, MGR, 0o640, b"key")
+    sys_.nodes["/srv/ts/tls/ca.crt"] = Node("file", 0, 0, 0o644, b"ca")
+    if ca_dir:
+        sys_.nodes["/srv/ts/tls/ca"] = Node("dir", 0, 0, 0o700)
+        if ca_key:
+            sys_.nodes["/srv/ts/tls/ca/ca.key"] = Node("file", 0, 0, 0o600, b"ca key")
+    return sys_
+
+
+@pytest.mark.parametrize("kw", [{}, {"ca_key": False}, {"ca_dir": False}])
+def test_tls_files_are_checked_and_the_ca_key_is_optional(kw):
+    sys_ = with_tls(**kw)
+    assert E.prepare(sys_, io.StringIO(), require_config=True) is True
+    assert [c for c in sys_.changes if "/srv/ts/tls" in c[1]] == []
+    assert sys_.fds == {}
+
+
+def test_first_prepare_without_tls_creates_an_empty_tls_dir():
+    sys_ = FakeSystem()
+    E.prepare(sys_, io.StringIO(), require_config=False)
+    assert sys_.nodes["/srv/ts/tls"] == Node("dir", 0, 0, 0o755)
+    assert not any(path.startswith("/srv/ts/tls/") for path in sys_.nodes)
+
+
+def test_tls_dir_missing_is_refused_with_the_command():
+    sys_ = with_tls()
+    for path in [p for p in sys_.nodes if p.startswith("/srv/ts/tls")]:
+        del sys_.nodes[path]
+    message = refused(sys_)
+    assert "/srv/ts/tls ausente" in message and "tsm-manager tls init" in message
+
+
+@pytest.mark.parametrize("name", ["server.crt", "server.key", "ca.crt"])
+def test_missing_tls_file_is_refused(name):
+    sys_ = with_tls()
+    del sys_.nodes[f"/srv/ts/tls/{name}"]
+    message = refused(sys_)
+    assert f"/srv/ts/tls/{name} ausente; gere com 'tsm-manager tls init" in message
+
+
+@pytest.mark.parametrize("path, node, fragment", [
+    ("server.crt", Node("file", 0, 0, 0o666), "server.crt: esperado file root:root (0:0) 0644"),
+    ("server.crt", Node("link", 0, 0, 0o777), "encontrado link"),
+    ("server.key", Node("file", 0, 0, 0o640), "server.key: esperado file root:tsm-manager"),
+    ("server.key", Node("file", MGR, MGR, 0o640), "encontrado file 19000:19000 0640"),
+    ("server.key", Node("file", 0, MGR, 0o644), "encontrado file 0:19000 0644"),
+    ("ca.crt", Node("dir", 0, 0, 0o755), "ca.crt: esperado file"),
+    ("ca", Node("dir", 0, 0, 0o755), "/srv/ts/tls/ca: esperado dir root:root (0:0) 0700"),
+    ("ca", Node("link", 0, 0, 0o777), "/srv/ts/tls/ca: esperado dir"),
+    ("ca/ca.key", Node("file", 0, 0, 0o644), "ca.key: esperado file root:root (0:0) 0600"),
+    ("ca/ca.key", Node("file", MGR, 0, 0o600), "encontrado file 19000:0 0600"),
+])
+def test_tls_file_with_another_owner_mode_or_type_is_refused(path, node, fragment):
+    sys_ = with_tls()
+    sys_.nodes[f"/srv/ts/tls/{path}"] = node
+    assert fragment in refused(sys_)
+
+
+def test_tls_dir_with_another_owner_is_refused():
+    sys_ = with_tls()
+    sys_.nodes["/srv/ts/tls"] = Node("dir", MGR, MGR, 0o755)
+    assert "/srv/ts/tls: esperado dir root:root" in refused(sys_)
+
+
+@pytest.mark.parametrize("api", [
+    {"tls_cert": "/srv/ts/outro/server.crt", "tls_key": "/srv/ts/tls/server.key"},
+    {"tls_cert": "/srv/ts/tls/server.crt", "tls_key": "/etc/server.key"},
+    {"tls_cert": "/srv/ts/tls/server.crt"},
+])
+def test_tls_paths_other_than_the_fixed_ones_are_refused(api):
+    sys_ = with_tls()
+    sys_.nodes["/srv/ts/etc/manager.json"].data = json.dumps({**CONFIG, "api": api}).encode()
+    assert "api.tls_cert e api.tls_key devem ser /srv/ts/tls/server.crt" in refused(sys_)
+
+
+def test_api_without_tls_skips_the_tls_files():
+    sys_ = layout(FakeSystem(), config={**CONFIG, "api": {"host": "127.0.0.1"}})
+    sys_.nodes["/srv/ts/tls"] = Node("dir", 0, 0, 0o755)
+    assert E.prepare(sys_, io.StringIO(), require_config=True) is True
+    assert E.tls_required(None) is False and E.tls_required({"api": "x"}) is False
+
+
+def test_tls_group_missing_from_the_image_is_refused():
+    sys_ = with_tls()
+    real = sys_.getgrnam
+    seen = []
+
+    def getgrnam(name):
+        seen.append(name)
+        # o grupo existe para os diretórios e para o modelo, não para o arquivo da chave
+        return None if name == "tsm-manager" and len(seen) > 10 else real(name)
+
+    sys_.getgrnam = getgrnam
+    assert "grupo ausente na imagem: tsm-manager" in refused(sys_)
 
 
 # ---------------------------------------------------------------- run e supervisão

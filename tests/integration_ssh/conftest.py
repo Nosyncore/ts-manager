@@ -431,6 +431,7 @@ def host_keys_of(name: str) -> list[str]:
 
 
 API_PORT = 8740
+TLS_API_PORT = 8443  # api.port do modelo deploy/server/manager.json
 SERVER_CONFIG = "/srv/ts/etc/manager.json"
 
 
@@ -440,14 +441,18 @@ def server_config() -> dict:
 
 
 def write_server_config(image: str, volume: str, config: dict | None = None,
-                        script: str = "") -> None:
+                        script: str = "", *, tls_ip: str | None = "127.0.0.1") -> None:
     """Grava no volume só a entrada do operador (``etc/manager.json``, root:tsm-manager
-    0640), num contêiner à parte; o resto do estado fica com o entrypoint. ``script`` roda
-    depois, como root, para montar estados de teste."""
+    0640), num contêiner à parte; o resto do estado fica com o entrypoint. Com TLS na config
+    e ``tls_ip``, gera a CA e o certificado como o operador (``tsm-manager tls init`` como
+    root). ``script`` roda depois, como root, para montar estados de teste."""
     cmd = "install -d -o root -g root -m 0755 /srv/ts/etc"
     if config is not None:
         cmd += (f" && cat > {SERVER_CONFIG} && chown root:tsm-manager {SERVER_CONFIG}"
                 f" && chmod 0640 {SERVER_CONFIG}")
+        if tls_ip and "tls_cert" in (config.get("api") or {}):
+            cmd += (f" && {VENV}/tsm-manager tls init --config {SERVER_CONFIG} --ip {tls_ip}"
+                    " > /dev/null")
     if script:
         cmd += f" && {script}"
     docker("run", "--rm", "-i", "--platform", PLATFORM, "--entrypoint", "/bin/sh", "-v",
@@ -464,8 +469,15 @@ def server_healthy(name: str) -> bool:
     if not container_running(name):
         logs = docker("logs", name, check=False)
         raise RuntimeError("contêiner encerrou:\n" + (logs.stdout + logs.stderr)[-2000:])
-    probe = ("import urllib.request; urllib.request.urlopen("
-             f"'http://127.0.0.1:{API_PORT}/health', timeout=2)")
+    # HTTP no loopback (config sem TLS) ou HTTPS na porta da API do modelo; só se está no
+    # ar: o certificado é conferido pelos testes de TLS
+    probe = ("import ssl, urllib.request\n"
+             "try:\n"
+             f"    urllib.request.urlopen('http://127.0.0.1:{API_PORT}/health', timeout=2)\n"
+             "except OSError:\n"
+             "    urllib.request.urlopen("
+             f"'https://127.0.0.1:{TLS_API_PORT}/health', timeout=2, "
+             "context=ssl._create_unverified_context())\n")
     return docker("exec", name, "python3", "-c", probe, check=False).returncode == 0
 
 

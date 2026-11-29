@@ -4,7 +4,8 @@
 contas do sistema), ``ssh-keygen`` real e uma chave de host Ed25519 gerada para o teste. A
 CLI (``migrate``, ``init-project``, ``bootstrap-admin``, ``requests approve``…) roda como
 processo, como o operador faria. Falhas injetadas (``TSM_MANAGER_FAULTS``) só valem com
-``test_faults``.
+``test_faults``. Com ``tls=True``, a config ganha ``api`` com TLS em ``127.0.0.1`` (arquivos em
+``<root>/tls``, gerados pelo teste com ``tsm-manager tls init``) e a URL passa a ``https://``.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -37,7 +39,8 @@ def free_port() -> int:
 
 
 def write_config(tmp: Path, root: Path, *, keygen: Path = KEYGEN, test_faults: bool = False,
-                 projects: tuple[str, ...] = ("demo", "outro")) -> Path:
+                 projects: tuple[str, ...] = ("demo", "outro"),
+                 api: dict[str, Any] | None = None) -> Path:
     """Config ``version: 2`` local, com uma chave de host Ed25519 gerada para o teste."""
     if not (tmp / "hostkey").exists():
         generate_key(KEYGEN, tmp / "hostkey", "ssh_host_ed25519_key")
@@ -50,23 +53,54 @@ def write_config(tmp: Path, root: Path, *, keygen: Path = KEYGEN, test_faults: b
                 "host_key_files": [str(tmp / "hostkey" / "ssh_host_ed25519_key.pub")]},
         "auth": {"ssh_keygen": str(keygen)}, "test_faults": test_faults,
         "projects": [{"id": p} for p in projects],
+        **({"api": api} if api is not None else {}),
     }), encoding="utf-8")
     return cfg
 
 
 class Server:
     def __init__(self, tmp: Path, *, test_faults: bool = False,
-                 projects: tuple[str, ...] = ("demo", "outro"), port: int | None = None) -> None:
+                 projects: tuple[str, ...] = ("demo", "outro"), port: int | None = None,
+                 tls: bool = False) -> None:
         self.tmp = tmp
         self.root = tmp / "srv"
-        self.cfg = write_config(tmp, self.root, test_faults=test_faults, projects=projects)
         self.port = port or free_port()  # port: a mesma de outro Manager (troca de servidor)
+        self.tls = tls
+        self.tls_dir = self.root / "tls"
+        api = None
+        if tls:
+            api = {"host": "127.0.0.1", "port": self.port,
+                   "tls_cert": str(self.tls_dir / "server.crt"),
+                   "tls_key": str(self.tls_dir / "server.key")}
+        self.cfg = write_config(tmp, self.root, test_faults=test_faults, projects=projects,
+                                api=api)
         self.proc: subprocess.Popen | None = None
         self.log = tmp / "serve.log"
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
+        return f"{'https' if self.tls else 'http'}://127.0.0.1:{self.port}"
+
+    @property
+    def ca_file(self) -> Path:
+        return self.tls_dir / "ca.crt"
+
+    def healthy(self) -> bool:
+        """Manager respondendo; com TLS, sem conferir o certificado (só se está no ar: os
+        testes de certificado vencido ou de outro IP sobem o Manager assim de propósito)."""
+        if not self.tls:
+            return Http(self.port).get("/health").status == 200
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as raw, \
+                    context.wrap_socket(raw, server_hostname="127.0.0.1") as conn:
+                conn.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Connection: close\r\n\r\n")
+                return conn.recv(64).startswith(b"HTTP/1.1 200")
+        except (OSError, ssl.SSLError):
+            return False
 
     @property
     def database(self) -> Path:
@@ -105,7 +139,10 @@ class Server:
         def up() -> bool:
             if self.proc.poll() is not None:
                 raise AssertionError(self.log.read_text("utf-8", "replace"))
-            return Http(self.port).get("/health").status == 200
+            try:
+                return self.healthy()
+            except OSError:
+                return False
 
         wait_until(up, 60, 0.2, "Manager no ar")
 

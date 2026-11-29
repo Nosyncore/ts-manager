@@ -82,16 +82,34 @@ def test_enroll_refuses_insecure_url_before_anything(tmp_path, url):
     assert t.requests == [] and not (tmp_path / "home").exists()
 
 
-def test_enroll_ca_file_checks(tmp_path):
+def test_enroll_ca_file_checks(tmp_path, test_certs):
     with pytest.raises(ConfigError, match="ca-file"):
         make(tmp_path, ScriptedTransport()).enroll(manager_url="https://h", invite=CODE,
                                                    ca_file="relativo.pem")
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    for name, data in (("lixo.pem", b"x"),
+                       ("com-chave.pem", test_certs.ca_cert.read_bytes()
+                        + test_certs.key.read_bytes()),
+                       ("dois.pem", test_certs.ca_cert.read_bytes()
+                        + test_certs.cert.read_bytes())):
+        (bad / name).write_bytes(data)
+        with pytest.raises(ConfigError, match=f"--ca-file .*{name}"):
+            make(tmp_path / name, ScriptedTransport()).enroll(
+                manager_url="https://h", invite=CODE, ca_file=str(bad / name))
+        assert not (tmp_path / name / "home").exists()  # nada criado antes da recusa
     ca = tmp_path / "ca.pem"
-    ca.write_text("x")
+    ca.write_bytes(test_certs.ca_cert.read_bytes())
     t = registered(ScriptedTransport())
-    make(tmp_path, t).enroll(manager_url="https://ts.example.net", invite=CODE, name="D",
-                             ca_file=str(ca))
-    assert read_home_config(Home(tmp_path / "home")).ca_file == str(ca)
+    res = make(tmp_path, t).enroll(manager_url="https://ts.example.net", invite=CODE, name="D",
+                                   ca_file=str(ca))
+    home = Home(tmp_path / "home")
+    assert read_home_config(home).ca_file == str(home.ca_file)
+    assert home.ca_file.read_bytes().replace(b"\r\n", b"\n") == \
+        test_certs.ca_cert.read_bytes().replace(b"\r\n", b"\n")
+    assert res.ca_fingerprint == test_certs.ca_fingerprint
+    ca.unlink()  # o arquivo recebido pode sumir: o tsm usa a cópia
+    assert read_home_config(home).ca_file == str(home.ca_file) and home.ca_file.is_file()
 
 
 def test_enroll_register_refusals(tmp_path):

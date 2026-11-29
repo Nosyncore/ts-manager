@@ -1,9 +1,9 @@
 """API HTTP do Manager (FastAPI). Rotas finas sobre ``ProjectService`` e o domínio.
 
-Só escuta em loopback. Autenticação só por sessão de challenge-response
-(``Authorization: Bearer tsm-s-…``), reconferida no banco a cada requisição; rotas
-``/auth``, ``/me``, ``/connection`` e ``/admin``; vínculos do banco; autorização pela matriz
-de ``identity.authz``.
+Escuta em loopback por HTTP ou, fora dele, só por HTTPS (``serving``). Autenticação só por
+sessão de challenge-response (``Authorization: Bearer tsm-s-…``), reconferida no banco a cada
+requisição; rotas ``/auth``, ``/me``, ``/connection`` e ``/admin``; vínculos do banco;
+autorização pela matriz de ``identity.authz``.
 
 Erros: corpo ``{status, message}`` com o código HTTP de ``tsm_common.protocol``.
 """

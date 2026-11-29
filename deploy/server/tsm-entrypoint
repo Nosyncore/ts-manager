@@ -13,9 +13,12 @@ conferido antes da primeira alteração, então uma recusa não deixa o estado p
 
     /srv/ts                         root:root, sem escrita de grupo e outros (recusa)
     manager/  projects/             tsm-manager:tsm-manager 0700 / 0755 (cria)
-    ssh/  etc/                      root:root 0755 (cria)
+    ssh/  etc/  tls/                root:root 0755 (cria)
     etc/manager.json                root:tsm-manager 0640 (obrigatória no run)
     ssh/ssh_host_ed25519_key[.pub]  root:root 0600 / 0644; o par é gerado se os dois faltarem
+    tls/server.crt  tls/ca.crt      root:root 0644            com api.tls_cert na config
+    tls/server.key                  root:tsm-manager 0640     (obrigatórios; nada é gerado
+    tls/ca/  tls/ca/ca.key          root:root 0700 / 0600     na subida: tsm-manager tls init)
 
 Cada componente é aberto sem seguir links (``O_NOFOLLOW``) a partir do descritor da raiz.
 A config do Manager define os projetos do helper: /etc/tsm/provision.json é gerado a partir
@@ -23,6 +26,9 @@ do modelo da imagem e dos ``projects`` da config, que precisa ter o mesmo ``root
 mesmos grupos do modelo; a faixa de UIDs das contas de dispositivo
 (``provisioner.uid_range``, padrão 20000-29999) também vai para ele e não pode conter os IDs
 fixos da imagem (``tsm-manager`` e grupos).
+
+Com TLS na config, ``api.tls_cert`` e ``api.tls_key`` são os caminhos fixos de ``tls/``; a
+chave da CA (``tls/ca/``) é opcional na subida (o ``serve`` não a usa).
 
 Antes de o sshd subir, ``tsm-manager reconcile`` (como tsm-manager) recria ou confere as
 contas de todos os dispositivos a partir do banco; estado divergente encerra o contêiner.
@@ -78,7 +84,18 @@ DIRS = (
     ("projects", MANAGER_USER, MANAGER_USER, 0o755),
     ("ssh", "root", "root", 0o755),
     ("etc", "root", "root", 0o755),
+    ("tls", "root", "root", 0o755),
 )
+TLS_DIR = f"{ROOT}/tls"
+TLS_CERT = f"{TLS_DIR}/server.crt"
+TLS_KEY = f"{TLS_DIR}/server.key"
+# (nome em tls/, grupo, modo) dos arquivos obrigatórios com TLS; todos de root
+TLS_FILES = (("server.crt", "root", 0o644), ("server.key", MANAGER_USER, 0o640),
+             ("ca.crt", "root", 0o644))
+TLS_CA_DIR_MODE = 0o700
+TLS_CA_KEY_MODE = 0o600
+TLS_HINT = (f"gere com 'tsm-manager tls init --config {ROOT}/etc/manager.json --ip <IP>' "
+            "(como root, num contêiner de uma vez sobre o mesmo volume)")
 CONFIG_MODE = 0o640
 PRIVATE_KEY_MODE = 0o600
 PUBLIC_KEY_MODE = 0o644
@@ -437,6 +454,51 @@ def read_config(sys_, root_fd: int, *, required: bool, etc_exists: bool) -> dict
     return cfg
 
 
+def tls_required(cfg: dict | None) -> bool:
+    """A config pede TLS? Com TLS, os caminhos têm de ser os fixos de ``tls/``."""
+    api = cfg.get("api") if isinstance(cfg, dict) else None
+    if not isinstance(api, dict) or ("tls_cert" not in api and "tls_key" not in api):
+        return False
+    if api.get("tls_cert") != TLS_CERT or api.get("tls_key") != TLS_KEY:
+        raise Refused(f"{CONFIG_PATH}: api.tls_cert e api.tls_key devem ser {TLS_CERT} e "
+                      f"{TLS_KEY}")
+    return True
+
+
+def check_tls(sys_, root_fd: int, *, tls_exists: bool) -> None:
+    """Certificado, chave e CA do servidor com os donos e modos de ``tsm-manager tls``."""
+    if not tls_exists:
+        raise Refused(f"{TLS_DIR} ausente; {TLS_HINT}")
+    tls_fd = sys_.open_subdir(root_fd, "tls")
+    try:
+        for name, group, mode in TLS_FILES:
+            gid = 0 if group == "root" else sys_.getgrnam(group)
+            if gid is None:
+                raise Refused(f"grupo ausente na imagem: {group}")
+            st = sys_.lstat_at(tls_fd, name)
+            if st is None:
+                raise Refused(f"{TLS_DIR}/{name} ausente; {TLS_HINT}")
+            if st != Stat("file", 0, gid, mode):
+                raise Refused(f"{TLS_DIR}/{name}: esperado file root:{group} (0:{gid}) "
+                              f"{mode:04o}, encontrado {_describe(st)}")
+        ca = sys_.lstat_at(tls_fd, "ca")
+        if ca is None:
+            return
+        if ca != Stat("dir", 0, 0, TLS_CA_DIR_MODE):
+            raise Refused(f"{TLS_DIR}/ca: esperado dir root:root (0:0) "
+                          f"{TLS_CA_DIR_MODE:04o}, encontrado {_describe(ca)}")
+        ca_fd = sys_.open_subdir(tls_fd, "ca")
+        try:
+            key = sys_.lstat_at(ca_fd, "ca.key")
+            if key is not None and key != Stat("file", 0, 0, TLS_CA_KEY_MODE):
+                raise Refused(f"{TLS_DIR}/ca/ca.key: esperado file root:root (0:0) "
+                              f"{TLS_CA_KEY_MODE:04o}, encontrado {_describe(key)}")
+        finally:
+            sys_.close(ca_fd)
+    finally:
+        sys_.close(tls_fd)
+
+
 def uid_range_for(cfg: dict, reserved: frozenset[int]) -> list[int]:
     """``provisioner.uid_range`` da config (ou o padrão), conferida como no Manager e sem os
     IDs fixos da imagem."""
@@ -518,6 +580,8 @@ def prepare(sys_, out, *, require_config: bool) -> bool:
                           etc_exists="etc" not in missing)
         provision = (provision_for(cfg, template, reserved_ids(sys_, template))
                      if cfg is not None else None)
+        if tls_required(cfg):
+            check_tls(sys_, root_fd, tls_exists="tls" not in missing)
         create_dirs(sys_, root_fd, missing, out)
         if new_key:
             generate_host_key(sys_, root_fd, out)

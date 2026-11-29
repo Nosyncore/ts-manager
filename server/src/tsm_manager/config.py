@@ -19,9 +19,17 @@ Formato ``version: 2`` (JSON)::
       "auth": {"challenge_ttl_s": 60, "session_ttl_s": 1800, "invite_ttl_s": 86400,
                "invite_ttl_max_s": 604800, "pending_ttl_s": 604800,
                "ssh_keygen": "/usr/bin/ssh-keygen", "sshsig_timeout_s": 5},
+      "api": {"host": "0.0.0.0", "port": 8443,                # opcional; padrão 127.0.0.1:8740
+              "tls_cert": "/srv/ts/tls/server.crt",            # sem TLS, só loopback
+              "tls_key": "/srv/ts/tls/server.key",
+              "openssl": "/usr/bin/openssl"},                  # só para tsm-manager tls
       "test_faults": false,
       "projects": [{"id": "demo", "rules": {"allow": [], "ignore": []}, "limits": {}}]
     }
+
+``api.host`` é um IP literal ou ``localhost``; fora do loopback, ``tls_cert`` e ``tls_key``
+são obrigatórios. Os dois ficam no mesmo diretório, que guarda também o certificado da CA
+(``ca.crt``) e a chave dela (``ca/ca.key``), gerados por ``tsm-manager tls init``.
 
 Usuários, dispositivos e vínculos ficam no banco (cadastro com convite e aprovação), não
 na config. A ``version: 1``, com identidades de teste e vínculos na própria config, é
@@ -61,6 +69,38 @@ DAY = 86_400
 # UIDs das contas de dispositivo: dentro da faixa de usuários comuns do login.defs do Ubuntu.
 UID_LIMITS = (1000, 60000)
 DEFAULT_UID_RANGE = (20000, 29999)
+DEFAULT_API_HOST = "127.0.0.1"
+DEFAULT_API_PORT = 8740
+OPENSSL_POSIX = "/usr/bin/openssl"
+OPENSSL_WINDOWS = r"C:\Program Files\Git\mingw64\bin\openssl.exe"
+
+
+def default_openssl(*, windows: bool | None = None) -> str:
+    """OpenSSL do Git for Windows no Windows; ``/usr/bin/openssl`` em POSIX."""
+    if windows is None:
+        windows = os.name == "nt"
+    return OPENSSL_WINDOWS if windows else OPENSSL_POSIX
+
+
+def is_loopback(host: str) -> bool:
+    """``localhost`` ou um IP de loopback (literal)."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def valid_listen_host(host: object) -> bool:
+    """Endereço em que a API escuta: IP literal ou ``localhost``."""
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)  # type: ignore[arg-type]
+    except ValueError:
+        return False
+    return isinstance(host, str)
 
 if TYPE_CHECKING:
     from tsm_manager.identity.base import AuthSettings
@@ -125,6 +165,26 @@ class ProvisionerConfig:
 
 
 @dataclass(frozen=True)
+class ApiConfig:
+    """Onde o ``serve`` escuta e com que certificado (sem TLS, só loopback)."""
+
+    host: str = DEFAULT_API_HOST
+    port: int = DEFAULT_API_PORT
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+    openssl: str = field(default_factory=default_openssl)
+
+    @property
+    def tls(self) -> bool:
+        return self.tls_cert is not None
+
+    @property
+    def tls_dir(self) -> Path | None:
+        """Diretório do certificado, da chave e da CA (``ca.crt``, ``ca/ca.key``)."""
+        return self.tls_cert.parent if self.tls_cert is not None else None
+
+
+@dataclass(frozen=True)
 class AuthConfig:
     challenge_ttl_s: int = 60
     session_ttl_s: int = 1800
@@ -156,6 +216,7 @@ class ManagerConfig:
     auth: AuthConfig
     ssh: SshConfig | None = None
     test_faults: bool = False
+    api: ApiConfig = field(default_factory=ApiConfig)
 
     @property
     def backups(self) -> Path:
@@ -322,6 +383,28 @@ def _uid_range(obj: Mapping[str, Any], where: str) -> tuple[int, int]:
     return int(value[0]), int(value[1])
 
 
+def _api(raw: Any) -> ApiConfig:
+    where = "config.api"
+    obj = _obj(raw, where, {"host", "port", "tls_cert", "tls_key", "openssl"}, set())
+    host = obj.get("host", DEFAULT_API_HOST)
+    if not valid_listen_host(host):
+        raise ManagerConfigError(f"{where}.host: esperado IP literal ou localhost")
+    port = _int(obj, "port", where, DEFAULT_API_PORT, 1, 65_535)
+    cert = Path(_absolute(obj, "tls_cert", where)) if "tls_cert" in obj else None
+    key = Path(_absolute(obj, "tls_key", where)) if "tls_key" in obj else None
+    if (cert is None) != (key is None):
+        raise ManagerConfigError(f"{where}: tls_cert e tls_key vão juntos")
+    if cert is not None and key is not None:
+        if cert.parent != key.parent:
+            raise ManagerConfigError(f"{where}: tls_cert e tls_key no mesmo diretório")
+        if cert == key:
+            raise ManagerConfigError(f"{where}: tls_cert e tls_key são arquivos diferentes")
+    elif not is_loopback(host):
+        raise ManagerConfigError(f"{where}.host fora do loopback exige tls_cert e tls_key")
+    openssl = _absolute(obj, "openssl", where) if "openssl" in obj else default_openssl()
+    return ApiConfig(host, port, cert, key, openssl)
+
+
 def _auth(raw: Any) -> AuthConfig:
     where = "config.auth"
     fields = {"challenge_ttl_s", "session_ttl_s", "invite_ttl_s", "invite_ttl_max_s",
@@ -344,7 +427,7 @@ def _auth(raw: Any) -> AuthConfig:
 def _load(cfg_path: Path, data: Mapping[str, Any]) -> ManagerConfig:
     top = _obj(data, "config",
                {"version", "root", "database", "shared_group", "workspace_group", "ssh",
-                "provisioner", "auth", "test_faults", "projects"},
+                "provisioner", "auth", "test_faults", "projects", "api"},
                {"version", "root", "shared_group", "workspace_group", "provisioner",
                 "projects"})
     root = Path(_text(top, "root", "config"))
@@ -376,4 +459,5 @@ def _load(cfg_path: Path, data: Mapping[str, Any]) -> ManagerConfig:
         cfg_path, root, projects, database,
         shared_group=_group(top, "shared_group", "config"),
         workspace_group=_group(top, "workspace_group", "config"),
-        provisioner=provisioner, auth=_auth(top.get("auth")), ssh=ssh, test_faults=faults)
+        provisioner=provisioner, auth=_auth(top.get("auth")), ssh=ssh, test_faults=faults,
+        api=_api(top["api"]) if "api" in top else ApiConfig())

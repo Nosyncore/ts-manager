@@ -89,6 +89,7 @@ class Server:
 
     def config(self, **provisioner) -> dict:
         data = server_config()
+        data.pop("api")  # API por HTTP no loopback do contêiner, com os relays socat
         data["provisioner"].update(provisioner)
         data["ssh"].update({"host": "127.0.0.1", "port": self.ports[22]})
         return data

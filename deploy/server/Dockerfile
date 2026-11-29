@@ -78,5 +78,5 @@ ARG REVISION=unknown
 LABEL org.opencontainers.image.title="tsm-server" \
       org.opencontainers.image.revision="$REVISION"
 VOLUME /srv/ts
-EXPOSE 22
+EXPOSE 22 8443
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/sbin/tsm-entrypoint"]
