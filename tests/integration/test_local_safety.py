@@ -72,7 +72,7 @@ def test_emptied_cache_halts(layout):
     _empty_dir(a.cache)
     s = a.wait_status("download", lambda s: s.status.halted, what="halt por cache esvaziado")
     assert s.status.halted
-    print(f"\nL8 (registro): cache esvaziado -> {s.raw_status}")
+    print(f"\ncache esvaziado (registro) -> {s.raw_status}")
     assert manifest(layout.shared) == shared_before
     a.tsm("resume", expect=3)
 
@@ -105,7 +105,7 @@ def test_junction_to_sentinel_is_not_followed(layout):
     assert not (ws / "data" / "link").exists()
     assert not any("secret" in k for k in manifest(ws))
     s = a.sessions()["upload"]
-    print(f"\nL9 (registro): junction -> problemas={[(p.path, p.error) for p in s.problems]}")
+    print(f"\njunction (registro) -> problemas={[(p.path, p.error) for p in s.problems]}")
     os.rmdir(a.work / "data" / "link")  # remove só a junction
 
 

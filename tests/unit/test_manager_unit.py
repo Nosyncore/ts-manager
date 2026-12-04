@@ -1,4 +1,5 @@
-"""SU1, SU3 e parsing do merge-tree: unitários do Manager, sem Git."""
+"""Unitários do Manager sem Git: pedido de publicação, validação das mudanças e dos
+limites, arquivo do projeto, loopback e detecção de binário."""
 
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ def _req(changes, **kw):
             "rules_digest": rules_digest(ProjectRules()), "changes": changes, **kw}
 
 
-# ---------------------------------------------------------------- SU1
+# ---------------------------------------------------------------- pedido de publicação
 
 
 def test_parse_request_normalizes_and_sorts():
@@ -89,7 +90,7 @@ def test_check_project_file():
     assert check_project_file(b'{"project_id": "x"}', "demo")
 
 
-# ---------------------------------------------------------------- SU3
+# ---------------------------------------------------------------- loopback e binários
 
 
 def test_loopback_only():

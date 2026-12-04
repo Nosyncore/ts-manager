@@ -1,4 +1,4 @@
-"""SU4: contrato da API HTTP sobre o Manager real (Git real, ``TestClient``)."""
+"""Contrato da API HTTP sobre o Manager real (Git real, ``TestClient``)."""
 
 from __future__ import annotations
 

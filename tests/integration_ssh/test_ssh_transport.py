@@ -46,7 +46,7 @@ def test_up_installs_arm64_agent_and_uses_managed_home(ssh_layout: SshLayout, re
     agent = c.sh("file -b /home/tsm-dev-a/.mutagen/agents/*/mutagen-agent || "
                  "od -An -tx1 -j18 -N2 /home/tsm-dev-a/.mutagen/agents/*/mutagen-agent",
                  check=False).stdout
-    print(f"\nS1 agente: {agent.strip()}")
+    print(f"\nagente: {agent.strip()}")
 
     # /srv/ts em outro filesystem que /home (staging em ~/.mutagen)
     devs = c.sh("stat -c %d /home /srv/ts").stdout.split()
@@ -135,7 +135,7 @@ def test_shared_is_read_only_for_device_accounts(ssh_layout: SshLayout):
     ssh_layout.extra_roots.append(evil)
     write(evil / "data" / "scripts" / "spells.lua", "-- sobrescrita indevida\n")
     outcome = _raw_create(a, evil, f"tsm-test-a:{SshLayout.shared}")
-    print(f"\nS3 sessão crua com beta=shared: {outcome}")
+    print(f"\nsessão crua com beta=shared: {outcome}")
     time.sleep(10)
     for s in _raw_sessions(a):
         print(f"shared somente leitura, estado: {s.raw_status} erro={s.last_error} problemas={len(s.problems)}")
@@ -153,7 +153,7 @@ def test_cross_access_denied_and_manager_reads_workspace(ssh_layout: SshLayout):
     ssh_layout.extra_roots += [evil, plain]
     write(evil / "x.lua", "-- de A para B\n")
     outcome = _raw_create(a, evil, f"tsm-test-a:{SshLayout.workspace('dev-b')}")
-    print(f"\nS4 dev-a -> workspace dev-b: {outcome}")
+    print(f"\ndev-a -> workspace dev-b: {outcome}")
     time.sleep(10)
     for s in _raw_sessions(a):
         print(f"acesso cruzado, estado: {s.raw_status} erro={s.last_error}")
@@ -199,7 +199,7 @@ def test_reconnection_after_network_loss_and_agent_kill(ssh_layout: SshLayout,
         t0 = time.monotonic()
         lost = _wait_not_watching(a)
         detect = time.monotonic() - t0
-        print(f"\nS5 rede caiu -> {lost.raw_status} (detectado em {detect:.1f}s)")
+        print(f"\nrede caiu -> {lost.raw_status} (detectado em {detect:.1f}s)")
         target.write_text("-- editado offline (rede)\n", encoding="utf-8")
     finally:
         docker("network", "connect", "bridge", c.name)
@@ -249,7 +249,7 @@ def test_case_collision_and_reserved_names(ssh_layout: SshLayout):
     code = a.tsm("flush", "--role", "download", expect=None)[0]
     s = a.sessions()["download"]
     problems = [(p.path, p.error[:160]) for p in s.problems]
-    print(f"\nS7 flush rc={code} status={s.raw_status} conflitos={s.conflicts} "
+    print(f"\nflush rc={code} status={s.raw_status} conflitos={s.conflicts} "
           f"problemas={problems}")
     cache = manifest(a.cache)
     print(f"cache data/scripts: {sorted(k for k in cache if k.startswith('data/scripts'))}")
@@ -276,7 +276,7 @@ def test_changed_host_key_is_refused(ssh_layout: SshLayout):
                                                             encoding="utf-8")
     time.sleep(20)
     s = a.sessions()["upload"]
-    print(f"\nS8 sessão existente após troca: {s.raw_status} erro={s.last_error}")
+    print(f"\nsessão existente após troca: {s.raw_status} erro={s.last_error}")
     assert s.status is not Status.WATCHING
     assert c.manifest(ws_a) == ws_before
 
@@ -299,6 +299,6 @@ def test_collect_ssh_commands(ssh_layout: SshLayout, record_property, tmp_path_f
     commands = sorted({ln.split("\t", 2)[2] for ln in lines if ln.count("\t") >= 2})
     out = tmp_path_factory.getbasetemp() / "s9-ssh-commands.txt"
     out.write_text("\n".join(commands) + "\n", encoding="utf-8")
-    print("\nS9 comandos executados via SSH:\n  " + "\n  ".join(commands))
+    print("\ncomandos executados via SSH:\n  " + "\n  ".join(commands))
     record_property("ssh_commands", commands)
     assert any("synchronizer" in cmd for cmd in commands)

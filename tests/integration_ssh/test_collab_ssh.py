@@ -254,7 +254,7 @@ print(n == 0 and merged == crlf.replace(b"a = 1", b"a = 10").replace(b"d = 4", b
     assert conflicts_line == ("[('b.bin', 'binary'), ('f.txt', 'content'), "
                               "('old.txt', 'delete_modify')]")
     assert crlf_line == "True"  # no Linux: bytes (CRLF, BOM) preservados no merge
-    print(f"\nG1: merge-tree do Git 2.43 marca old.txt como conflito? {raw_line}")
+    print(f"\nmerge-tree do Git 2.43 marca old.txt como conflito? {raw_line}")
 
 
 # ----------------------------------------------------------------

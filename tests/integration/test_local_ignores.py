@@ -96,7 +96,7 @@ def test_deleting_dir_whose_beta_copy_holds_ignored_content(layout, record_prope
     problems = [(p.path, p.error) for p in up.problems]
     record_property("dir_with_ignored_remaining", remaining)
     record_property("dir_with_ignored_problems", problems)
-    print(f"\nL4 (registro): restante={remaining} problemas={problems} status={up.raw_status}")
+    print(f"\ndiretório com ignorados (registro): restante={remaining} problemas={problems} status={up.raw_status}")
 
     record_property("dir_with_ignored_conflicts", up.conflicts)
     print(f"conflitos registrados: {up.conflicts}")

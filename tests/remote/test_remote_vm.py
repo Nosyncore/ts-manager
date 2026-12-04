@@ -40,7 +40,7 @@ def test_two_devices_four_sessions_real_arm64(remote_layout: RemoteLayout, recor
         up_pc(pc)
     record_property("up_seconds", round(time.monotonic() - t0, 1))
     arch = lay.sh(a, "uname -m; ls .mutagen/agents/*/mutagen-agent").stdout
-    print(f"\nV1 alvo: {' | '.join(arch.split())}")
+    print(f"\nalvo: {' | '.join(arch.split())}")
     assert "aarch64" in arch and "mutagen-agent" in arch
 
     m = lay.matcher()
@@ -124,7 +124,7 @@ def test_reconnect_after_own_agents_are_killed(remote_layout: RemoteLayout, reco
     lay.sh(a, "pkill -KILL -u tsm-poc-dev-a -f 'mutagen-agen[t] synchronizer' || true")
     lost = a.wait_status("upload", lambda s: s.status is not Status.WATCHING, 120,
                          "upload sair de watching")
-    print(f"\nV3 agente morto -> {lost.raw_status}")
+    print(f"\nagente morto -> {lost.raw_status}")
     (a.work / "data" / "scripts" / "spells.lua").write_text("-- offline na VM\n",
                                                             encoding="utf-8")
     t0 = time.monotonic()
@@ -209,7 +209,7 @@ def test_agent_resource_usage(remote_layout: RemoteLayout, record_property):
     idle_cpu = _cpu_delta(s0, s1)
     idle_pct = 100 * idle_cpu / (t1 - t0)
     idle_rss = sorted(v.rss_kb for v in s1.values())
-    print(f"\nV4 repouso ({t1 - t0:.0f}s): CPU agentes={idle_cpu:.2f}s "
+    print(f"\nrepouso ({t1 - t0:.0f}s): CPU agentes={idle_cpu:.2f}s "
           f"({idle_pct:.2f}% de 1 vCPU); "
           f"RSS kB={idle_rss} (total {sum(idle_rss) / 1024:.1f} MB)")
 
