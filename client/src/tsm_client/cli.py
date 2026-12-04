@@ -63,7 +63,7 @@ from tsm_client.service import (
     RefusedError,
     TransportService,
     resolve_executable,
-    upload_root_emptied,
+    upload_reset_allowed,
 )
 from tsm_client.sessions import Role, SessionRuleError
 from tsm_client.ssherrors import ssh_hint
@@ -299,7 +299,7 @@ def _print_status(service: TransportService, out: TextIO, as_json: bool,
                 f"    conflitos: {s.conflicts} (destino tem conteúdo que impede a réplica; "
                 "veja 'mutagen sync list --long')\n"
             )
-        if s.status.halted and upload_root_emptied(s):
+        if s.status.halted and upload_reset_allowed(s):
             out.write(
                 "    workspace no servidor vazio (restauração do Manager?): o próximo 'tsm "
                 "publish' ou 'tsm resume --confirm-halted' recomeça a partir da pasta local\n"

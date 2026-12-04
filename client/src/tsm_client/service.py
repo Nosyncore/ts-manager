@@ -72,6 +72,19 @@ def upload_root_emptied(s: SessionState) -> bool:
             and s.status is Status.HALTED_ON_ROOT_EMPTIED)
 
 
+def has_files(root: Path) -> bool:
+    """A pasta tem ao menos um arquivo (o reset não esvazia o workspace por engano)."""
+    return any(p.is_file() for p in root.rglob("*")) if root.is_dir() else False
+
+
+def upload_reset_allowed(s: SessionState) -> bool:
+    """Upload parado porque o workspace ficou vazio enquanto a pasta local (alpha) ainda tem
+    arquivos: o ``reset`` recomeça a partir dela. Com a pasta local também vazia, a parada é a
+    salvaguarda de sempre e nada é reiniciado."""
+    return (upload_root_emptied(s) and s.alpha.protocol == "local"
+            and has_files(Path(s.alpha.path)))
+
+
 def resolve_executable(cfg: Config, cwd: Path | None = None) -> Path:
     """Mutagen: ``mutagen.executable`` da config > instalação pelo pacote (``install.json``)
     > ``.tools`` do repositório, subindo a partir do ``<home>`` e do diretório atual."""
@@ -215,8 +228,9 @@ class TransportService:
             )
         targets = [s for s in sessions if s.paused or s.status.halted]
         # o resume não tira o upload de halted-on-root-emptied (o workspace no servidor ficou
-        # vazio, por exemplo depois de uma restauração do Manager): só o reset
-        emptied = [s for s in targets if upload_root_emptied(s)]
+        # vazio, por exemplo depois de uma restauração do Manager): só o reset, e só com
+        # arquivos na pasta local
+        emptied = [s for s in targets if upload_reset_allowed(s)]
         self.adapter.reset([s.identifier for s in emptied])
         self.adapter.resume([s.identifier for s in targets if s not in emptied])
         return targets

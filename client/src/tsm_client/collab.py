@@ -51,7 +51,7 @@ from tsm_client.pulling import (
     wait_cache,
 )
 from tsm_client.adapters.mutagen.models import Status
-from tsm_client.service import RefusedError, TransportService
+from tsm_client.service import RefusedError, TransportService, has_files
 from tsm_client.sessions import Binding, Role
 from tsm_client.state import BindingState, StateError, StateStore, now_iso
 from tsm_common import protocol as P
@@ -136,7 +136,7 @@ class CollabService:
             raise RefusedError(f"sessão de {role.value} pausada: rode 'tsm resume'")
         emptied = (role is Role.UPLOAD
                    and s.status.value == Status.HALTED_ON_ROOT_EMPTIED.value)
-        if emptied and _has_files(self._local_root(b)):
+        if emptied and has_files(self._local_root(b)):
             self.transport.adapter.reset([s.identifier])
             self.notices.append(
                 f"o workspace no servidor estava vazio (restauração do Manager?): a sessão "
@@ -527,8 +527,3 @@ class CollabService:
                 "kind": "tls" if isinstance(exc, ManagerTlsRefused) else "identity",
                 "pending": isinstance(exc, IdentityPending), "message": str(exc)}
         return info
-
-
-def _has_files(root: Path) -> bool:
-    """A pasta local tem ao menos um arquivo (o reset não esvazia o workspace por engano)."""
-    return any(p.is_file() for p in root.rglob("*")) if root.is_dir() else False

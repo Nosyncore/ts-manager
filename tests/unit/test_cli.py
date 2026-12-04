@@ -130,8 +130,10 @@ def test_status_daemon_stopped(env):
 
 def test_status_lists_only_own_bindings(env):
     up, _ = specs_of(env)
+    work = str(env["tmp"] / "pcA" / "work")
     env["state"]["sessions"] = [
-        session_json(up.name, "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied"),
+        session_json(up.name, "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied",
+                     alpha=work),
         session_json("tsm-x-up", "outro", "upload", "sync_O1"),
     ]
     code, out, _ = env["call"]("status", "--json")
@@ -141,6 +143,18 @@ def test_status_lists_only_own_bindings(env):
     assert data["sessions"][1]["status"] == "absent"
     code, out, _ = env["call"]("status")
     assert "workspace no servidor vazio" in out and "ausente" in out
+
+
+def test_status_with_the_local_folder_also_emptied(env):
+    up, _ = specs_of(env)
+    empty = env["tmp"] / "vazia"
+    empty.mkdir()
+    env["state"]["sessions"] = [
+        session_json(up.name, "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied",
+                     alpha=str(empty))]
+    code, out, _ = env["call"]("status")
+    assert code == EXIT_OK
+    assert "parada por salvaguarda" in out and "workspace no servidor vazio" not in out
 
 
 def test_flush_by_role(env):
@@ -216,10 +230,28 @@ def test_resume_confirm_halted_resets_the_emptied_upload(env):
     """O resume não tira o upload de halted-on-root-emptied (o workspace no servidor ficou
     vazio): só o reset; as outras sessões paradas seguem com o resume."""
     env["state"]["sessions"] = [
-        session_json("a", "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied"),
+        session_json("a", "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied",
+                     alpha=str(env["tmp"] / "pcA" / "work")),
         session_json("b", "demo-pca", "download", "sync_D1", status="halted-on-root-emptied")]
     code, _, _ = env["call"]("resume", "--confirm-halted")
     assert code == EXIT_OK
     calls = [c[0][1:] for c in env["runner"].calls if c[0][1:3] in (["sync", "reset"],
                                                                      ["sync", "resume"])]
     assert calls == [["sync", "reset", "sync_U1"], ["sync", "resume", "sync_D1"]]
+
+
+@pytest.mark.parametrize("local", ["vazia", "ausente"])
+def test_resume_confirm_halted_keeps_the_upload_when_the_local_folder_is_empty(env, local):
+    """Sem arquivos na pasta local, o reset copiaria o vazio para o workspace: a sessão só
+    recebe o resume, como as demais paradas por salvaguarda."""
+    folder = env["tmp"] / local
+    if local == "vazia":
+        folder.mkdir()
+    env["state"]["sessions"] = [
+        session_json("a", "demo-pca", "upload", "sync_U1", status="halted-on-root-emptied",
+                     alpha=str(folder)),
+        session_json("b", "demo-pca", "download", "sync_D1", paused=True)]
+    code, _, _ = env["call"]("resume", "--confirm-halted")
+    assert code == EXIT_OK
+    assert ["sync", "reset"] not in verbs(env["runner"])
+    assert env["runner"].args() == ["sync", "resume", "sync_U1", "sync_D1"]
