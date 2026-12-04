@@ -267,6 +267,16 @@ def home_connections(home: Home, hc: HomeConfig) -> list[Connection]:
     return [read_connection(home, hc, hb) for hb in hc.bindings]
 
 
+def unenrolled_config(home: Home) -> Config:
+    """``Config`` sem dispositivo, só para o ``tsm doctor`` antes do ``tsm enroll``: caminhos
+    do ``<home>`` (nada é criado) e o OpenSSH padrão (instalação ou Git for Windows); sem o
+    HOME gerenciado do ssh, que só existe depois do cadastro."""
+    settings = MutagenSettings(data_directory=home.mutagen_data, executable=None,
+                               ssh_path=default_ssh_path(), ssh_home=None)
+    return Config(path=home.config_path, device_id="", mutagen=settings, bindings=(),
+                  home=home)
+
+
 def load_home_config(home: Home) -> Config:
     hc = read_home_config(home)
     settings = MutagenSettings(

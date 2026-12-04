@@ -92,6 +92,11 @@ def executable_path(tools_root: Path, platform_name: str | None = None) -> Path:
     return install_dir(tools_root, name) / ASSETS[name].executable
 
 
+def mirror_dir(tools_root: Path) -> Path:
+    """Espelho local dos arquivos originais da release: ``<tools>/mutagen/mirror/v<ver>``."""
+    return tools_root / "mutagen" / "mirror" / f"v{MUTAGEN_VERSION}"
+
+
 def find_tools_root(start: Path) -> Path | None:
     """Procura ``.tools/mutagen/v<ver>`` subindo a partir de ``start``."""
     for candidate in (start, *start.parents):

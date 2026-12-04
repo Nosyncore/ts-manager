@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tsm_client import install
 from tsm_client.adapters.mutagen import MutagenAdapter, SessionState, pins
 from tsm_client.adapters.mutagen.models import Status
 from tsm_client.adapters.mutagen.runner import tool_version
@@ -72,8 +73,16 @@ def upload_root_emptied(s: SessionState) -> bool:
 
 
 def resolve_executable(cfg: Config, cwd: Path | None = None) -> Path:
+    """Mutagen: ``mutagen.executable`` da config > instalação pelo pacote (``install.json``)
+    > ``.tools`` do repositório, subindo a partir do ``<home>`` e do diretório atual."""
     if cfg.mutagen.executable is not None:
         return cfg.mutagen.executable
+    try:
+        inst = install.current()
+    except install.InstallError as exc:
+        raise ConfigError(str(exc)) from exc
+    if inst is not None:
+        return inst.mutagen
     for start in (cfg.path.parent, (cwd or Path.cwd()).resolve()):
         root = pins.find_tools_root(start)
         if root is not None:
@@ -246,9 +255,17 @@ class TransportService:
             r.add("ssh", f"busca padrão do Mutagen ({shutil.which('ssh') or 'não encontrado'})")
         if self.cfg.mutagen.ssh_home is not None:
             cfg_file = self.cfg.mutagen.ssh_home / ".ssh" / "config"
-            r.add("HOME gerenciado", str(self.cfg.mutagen.ssh_home), ok=cfg_file.is_file())
+            # a config SSH só existe depois do primeiro 'tsm bind' de um vínculo SSH
+            needed = any(b.workspace.is_remote or b.shared.is_remote for b in self.cfg.bindings)
+            if cfg_file.is_file() or needed:
+                r.add("HOME gerenciado", str(self.cfg.mutagen.ssh_home), ok=cfg_file.is_file())
+            else:
+                r.add("HOME gerenciado", f"{self.cfg.mutagen.ssh_home} (sem vínculo SSH)")
         r.add("dados do daemon", str(self.cfg.mutagen.data_directory))
-        running = self.adapter.daemon_running()
+        # sem a pasta (dispositivo ainda não cadastrado), nada é consultado: o Mutagen poderia
+        # criá-la dentro de um <home> que o enroll ainda vai preparar
+        running = (self.cfg.mutagen.data_directory.is_dir()
+                   and self.adapter.daemon_running())
         r.add("daemon", "rodando" if running else "parado")
         if running:
             r.add("sessões gerenciadas", str(len(self.managed_sessions())))

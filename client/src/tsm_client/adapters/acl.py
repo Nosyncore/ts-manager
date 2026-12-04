@@ -80,6 +80,59 @@ def current_user_sid() -> str:
         kernel32.CloseHandle(token)
 
 
+def file_sddl(path: Path) -> str:
+    """DACL de ``path`` em SDDL (``D:P(A;;FA;;;S-1-…)``), lida pela API do Windows."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.c_void_p]
+    se_file_object, dacl_info, sddl_revision_1 = 1, 0x4, 1
+
+    dacl, sd = ctypes.c_void_p(), ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(str(path), se_file_object, dacl_info, None, None,
+                                        ctypes.byref(dacl), None, ctypes.byref(sd))
+    if rc != 0:
+        raise AclError(f"não foi possível ler a ACL de {path} ({rc})")
+    try:
+        text = wintypes.LPWSTR()
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd, sddl_revision_1, dacl_info, ctypes.byref(text), None):
+            raise AclError(f"ConvertSecurityDescriptorToStringSecurityDescriptorW falhou "
+                           f"({ctypes.get_last_error()})")
+        try:
+            return str(text.value)
+        finally:
+            kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    finally:
+        kernel32.LocalFree(sd)
+
+
+_ACE_RE = re.compile(r"\(([^;()]*);[^;()]*;[^;()]*;[^;()]*;[^;()]*;([^;()]*)(?:;[^()]*)?\)")
+
+
+def parse_dacl(sddl: str) -> tuple[bool, list[str]]:
+    """``(protegida, trustees com permissão)`` da parte ``D:`` de um SDDL. Só ACEs de
+    permissão (``A``, ``OA``) contam; negações não dão acesso a ninguém."""
+    start = sddl.find("D:")
+    if start < 0:
+        return False, []
+    body = sddl[start + 2:]
+    end = body.find("S:")
+    body = body if end < 0 else body[:end]
+    flags = body.split("(", 1)[0]
+    trustees = [m.group(2) for m in _ACE_RE.finditer(body) if m.group(1) in ("A", "OA")]
+    return "P" in flags, trustees
+
+
 class WindowsAcl:
     def __init__(self, icacls: Path | None = None, *,
                  sid: Callable[[], str] = current_user_sid,

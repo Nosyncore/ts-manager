@@ -53,7 +53,8 @@ class Cli:
 
     def toolkit(self) -> Toolkit:
         return Toolkit(acl=self.acl, keygen=lambda p, h: self.keygen, transport=self.t,
-                       sleep=lambda s: None, monotonic=lambda: 0.0, hostname=lambda: "pc")
+                       sleep=lambda s: None, monotonic=lambda: 0.0, hostname=lambda: "pc",
+                       local_check=lambda ssh_dir, git, key: ([], []))
 
     def collab(self, cfg, service):
         cli = self

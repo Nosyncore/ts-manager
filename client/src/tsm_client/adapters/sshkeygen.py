@@ -32,6 +32,13 @@ class KeygenError(RuntimeError):
 
 
 def default_ssh_path(platform: str = sys.platform) -> Path:
+    """Diretório do OpenSSH sem ``mutagen.ssh_path`` na config: o da instalação pelo pacote
+    (``install.json``) ou o caminho padrão do Git for Windows."""
+    from tsm_client import install
+
+    inst = install.current()
+    if inst is not None:
+        return inst.ssh_dir
     return Path(r"C:\Program Files\Git\usr\bin") if platform == "win32" else Path("/usr/bin")
 
 

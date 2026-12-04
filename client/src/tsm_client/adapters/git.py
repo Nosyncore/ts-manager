@@ -34,6 +34,11 @@ class MergeOutcome:
 def find_git(configured: str | None = None) -> str:
     if configured:
         return configured
+    from tsm_client import install
+
+    inst = install.current()
+    if inst is not None:
+        return str(inst.git)
     found = shutil.which("git")
     if found:
         return found

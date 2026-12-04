@@ -41,17 +41,25 @@ from tsm_client.adapters.manager import (
     ManagerUrlError,
 )
 from tsm_client.adapters.mutagen import MutagenAdapter, MutagenError, SubprocessRunner, mutagen_env
-from tsm_client.adapters.sshkeygen import KeygenError
+from tsm_client.adapters.sshkeygen import KeygenError, default_ssh_path
 from tsm_client.admin import AdminService, parse_duration, ssh_pending
 from tsm_client.collab import CollabService, PublishReport, PullReport
-from tsm_client.config import Config, ConfigError, load_home_config, read_home_config
+from tsm_client.config import (
+    Config,
+    ConfigError,
+    load_home_config,
+    read_home_config,
+    unenrolled_config,
+)
 from tsm_client.enroll import Identity, Toolkit
 from tsm_client.home import Home, HomeError, resolve_home
+from tsm_client.install import InstallError
 from tsm_client.login import IdentityPending, IdentityRefused, ManagerRefused
 from tsm_client.paths import PathError
 from tsm_client.pulling import CONFLICT, CacheNotReady, PlanError
 from tsm_client.rules import RulesError
 from tsm_client.service import (
+    DoctorReport,
     RefusedError,
     TransportService,
     resolve_executable,
@@ -162,8 +170,11 @@ def build_parser() -> argparse.ArgumentParser:
     usr.add_parser("unblock").add_argument("id")
 
     # ------------------------------------------------------------ transporte
-    sub.add_parser("doctor", help="verifica Mutagen, ssh, daemon, o Manager (TLS) e a porta e "
-                                  "a chave de host SSH de cada vínculo")
+    dc = sub.add_parser("doctor", help="verifica Python, instalação, Mutagen, ssh, ssh-keygen, "
+                                       "git, daemon, a chave do dispositivo, o Manager (TLS) e a "
+                                       "porta e a chave de host SSH de cada vínculo")
+    dc.add_argument("--local", action="store_true",
+                    help="só as verificações desta máquina (sem Manager e sem SSH)")
     sub.add_parser("up", help="cria ou retoma as sessões (idempotente)")
     st = sub.add_parser("status", help="estado das sessões e do vínculo")
     st.add_argument("--json", action="store_true", help="saída em JSON")
@@ -547,15 +558,35 @@ def _ssh_report(home: Home, hc: Any, toolkit: Toolkit) -> list[tuple[str, str, b
     return lines
 
 
+def _doctor(args: argparse.Namespace, cfg: Config, service: TransportService,
+            home: Home | None, toolkit: Toolkit) -> DoctorReport:
+    """Linhas do ``tsm doctor``: as locais (Python, instalação, Mutagen, ssh, ssh-keygen, git,
+    daemon e a ACL da chave), depois o Manager e o SSH dos vínculos, salvo com ``--local`` ou
+    sem dispositivo cadastrado."""
+    from tsm_client.local_check import local_lines
+
+    enrolled = home is not None and home.config_path.is_file()
+    ssh_dir = cfg.mutagen.ssh_path or default_ssh_path()
+    check = toolkit.local_check or local_lines
+    head, tail = check(ssh_dir, cfg.git, home.key_path if enrolled else None)
+    report = DoctorReport()
+    for line in [*head, *service.doctor().lines, *tail]:
+        report.add(*line)
+    if home is not None and not enrolled:
+        report.add("dispositivo", "não cadastrado neste diretório do tsm: rode "
+                   "'tsm enroll --manager <URL> --invite <código>'")
+    elif home is not None and not args.local:
+        for line in _manager_report(home, toolkit):
+            report.add(*line)
+    return report
+
+
 def _run_transport(args: argparse.Namespace, cfg: Config, service: TransportService,
                    collab_factory: CollabFactory, out: TextIO, err: TextIO, *,
                    home: Home | None = None, toolkit: Toolkit | None = None) -> int:
     match args.command:
         case "doctor":
-            report = service.doctor()
-            if home is not None and toolkit is not None:
-                for line in _manager_report(home, toolkit):
-                    report.add(*line)
+            report = _doctor(args, cfg, service, home, toolkit or Toolkit())
             for label, value, ok in report.lines:
                 out.write(f"{'ok ' if ok else 'ERRO'} {label}: {value}\n")
             return EXIT_OK if report.ok else EXIT_MUTAGEN
@@ -807,7 +838,10 @@ def run(argv: Sequence[str], *, config: Config | None = None,
             if args.command in IDENTITY_COMMANDS:
                 return _run_identity(args, home, toolkit, service_factory, collab_factory,
                                      out, err)
-            cfg = load_home_config(home)
+            if args.command == "doctor" and not home.config_path.is_file():
+                cfg = unenrolled_config(home)  # antes do enroll: só as linhas locais
+            else:
+                cfg = load_home_config(home)
         service = service_factory(cfg)
         if args.command in COLLAB_COMMANDS:
             return _run_collab(args, collab_factory(cfg, service), out, err)
@@ -820,7 +854,7 @@ def run(argv: Sequence[str], *, config: Config | None = None,
         err.write(f"tsm: recusado: {exc}\n")
         return _refused_code(exc)
     except (ConfigError, SessionRuleError, PathError, RulesError, PlanError, HomeError,
-            ManagerUrlError) as exc:
+            ManagerUrlError, InstallError) as exc:
         err.write(f"tsm: configuração ou uso inválido: {exc}\n")
         return EXIT_CONFIG
     except (RefusedError, StateError) as exc:
