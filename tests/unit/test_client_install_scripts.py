@@ -62,7 +62,7 @@ ConvertTo-Json -Compress @(
     bin_ = r"C:\Users\x\AppData\Local\Programs\tsm\bin"
     assert result == [
         rf"%USERPROFILE%\a;C:\b;{bin_}",
-        rf"C:\b;{bin_}",
+        rf"C:\b;{bin_};",                     # ';' final mantido no fim
         bin_,
         "",                                   # já presente (outra caixa, \ final)
         r"%USERPROFILE%\a;;C:\b",             # %...% e entradas vazias preservadas
@@ -70,6 +70,22 @@ ConvertTo-Json -Compress @(
         "",                                   # ausente: nada a remover
         "",
     ]
+
+
+@pytest.mark.parametrize("before", [
+    r"C:\b;",
+    r"C:\b",
+    r"%USERPROFILE%\a;;C:\b;",
+    r"C:\b;;",
+    "",
+])
+def test_path_round_trip_is_byte_for_byte(before):
+    """Instalar e desinstalar devolve o valor bruto anterior, inclusive o ';' final."""
+    result = ps(f"""
+$bin = 'C:\\Users\\x\\AppData\\Local\\Programs\\tsm\\bin'
+$added = Add-TsmPathEntry {q(before)} $bin
+ConvertTo-Json -Compress @($added, [string](Remove-TsmPathEntry $added $bin))""")
+    assert result[1] == before, result
 
 
 def test_path_entry_compares_expanded_variables():

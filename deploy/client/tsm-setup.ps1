@@ -183,13 +183,14 @@ function Test-TsmSamePathEntry {
 
 function Add-TsmPathEntry {
     # Novo valor bruto do PATH com a entrada no fim, ou $null se ela já estiver lá. Entradas
-    # %...% e o resto do texto ficam como estão.
+    # %...% e o resto do texto ficam como estão; um ';' final continua no fim, para que a
+    # remoção devolva exatamente o valor anterior.
     param([string]$Current, [string]$Entry)
     foreach ($part in ($Current -split ';')) {
         if ($part.Trim() -and (Test-TsmSamePathEntry $part $Entry)) { return $null }
     }
     if ([string]::IsNullOrEmpty($Current)) { return $Entry }
-    if ($Current.EndsWith(';')) { return $Current + $Entry }
+    if ($Current.EndsWith(';')) { return $Current + $Entry + ';' }
     return "$Current;$Entry"
 }
 
