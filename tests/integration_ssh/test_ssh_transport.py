@@ -297,7 +297,7 @@ def test_collect_ssh_commands(ssh_layout: SshLayout, record_property, tmp_path_f
     a.wait_watching(timeout=SSH_TIMEOUT)
     lines = c.audit_log()
     commands = sorted({ln.split("\t", 2)[2] for ln in lines if ln.count("\t") >= 2})
-    out = tmp_path_factory.getbasetemp() / "s9-ssh-commands.txt"
+    out = tmp_path_factory.getbasetemp() / "ssh-commands.txt"
     out.write_text("\n".join(commands) + "\n", encoding="utf-8")
     print("\ncomandos executados via SSH:\n  " + "\n  ".join(commands))
     record_property("ssh_commands", commands)
