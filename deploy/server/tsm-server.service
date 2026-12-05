@@ -1,0 +1,27 @@
+# Contêiner do servidor do TS Manager (sshd dos dispositivos, helper e Manager).
+# Imagem, endereço das portas e capacidades vêm de /etc/default/tsm-server, gerado por
+# tsm-host (install e image). O docker run fica em primeiro plano: a saída do contêiner vai
+# para o journald desta unit (journalctl -u tsm-server). O entrypoint sai com 0 na parada
+# pedida e com 1 em estado recusado ou processo encerrado; o systemd reinicia só na falha e
+# desiste depois de cinco tentativas em 300 s.
+[Unit]
+Description=TS Manager (contêiner tsm-server)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/default/tsm-server
+ExecStartPre=-/usr/bin/docker rm -f tsm-server
+ExecStart=/usr/bin/docker run --rm --name tsm-server --pull never --cap-drop ALL $TSM_CAP_ARGS --sysctl net.ipv4.ip_unprivileged_port_start=0 -p ${TSM_BIND}:443:8443 -p ${TSM_BIND}:2222:22 -v /srv/tsm:/srv/ts ${TSM_IMAGE}
+ExecStop=/usr/bin/docker stop -t 30 tsm-server
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

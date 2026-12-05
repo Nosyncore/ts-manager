@@ -1,0 +1,200 @@
+#!/usr/bin/python3 -I
+"""tsm-server-cli: comandos do Manager no contêiner tsm-server, a partir do host (root).
+
+Uso: tsm-server-cli <comando do tsm-manager> [argumentos]
+
+- invites, requests, users, devices, bootstrap-admin, init-project, verify, reconcile e
+  recover rodam no contêiner em execução como tsm-manager (docker exec); no init-project, o
+  --from é um diretório do host, copiado para um temporário no contêiner e removido no fim;
+- backup, tls status e tls renew rodam no contêiner em execução como root;
+- tls init e restore exigem o serviço parado e rodam num contêiner de uma vez com a imagem
+  de /etc/default/tsm-server, as mesmas capacidades e sem rede. O restore recebe o arquivo
+  do host, montado só para leitura;
+- serve e migrate são do entrypoint e são recusados.
+
+O --config é sempre /srv/ts/etc/manager.json (acrescentado aqui). O código de saída é o do
+tsm-manager; 2 também para uso inválido ou contêiner parado, 3 para o serviço rodando num
+comando que exige o serviço parado.
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import shlex
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass
+
+CONTAINER = "tsm-server"
+DOCKER = "/usr/bin/docker"
+MANAGER_BIN = "/opt/tsm-venv/bin/tsm-manager"
+CONFIG = "/srv/ts/etc/manager.json"
+STATE = "/srv/tsm"
+ENV_FILE = "/etc/default/tsm-server"
+RESTORE_MOUNT = "/restore"
+AS_MANAGER = ("invites", "requests", "users", "devices", "bootstrap-admin", "init-project",
+              "verify", "reconcile", "recover")
+REFUSED = ("serve", "migrate")
+EXIT_USAGE, EXIT_REFUSED = 2, 3
+
+
+@dataclass
+class Plan:
+    """Comandos em ordem (para no primeiro que falha) e a limpeza, sempre executada."""
+
+    steps: list[list[str]]
+    cleanup: list[str] | None = None
+
+
+class UsageError(Exception):
+    def __init__(self, message: str, code: int = EXIT_USAGE) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def read_env(text: str | None) -> dict[str, str]:
+    out = {}
+    for line in (text or "").splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            out[key.strip()] = value.strip()
+    return out
+
+
+def mode_of(args: list[str]) -> str:
+    """``manager``, ``root`` (exec) ou ``oneshot`` (contêiner de uma vez)."""
+    if not args or args[0] in ("-h", "--help"):
+        raise UsageError("uso: tsm-server-cli <comando do tsm-manager> [argumentos]")
+    if "--config" in args or any(a.startswith("--config=") for a in args):
+        raise UsageError(f"--config é fixo ({CONFIG})")
+    command = args[0]
+    if command in REFUSED:
+        raise UsageError(f"'{command}' é executado pelo entrypoint do contêiner")
+    if command in AS_MANAGER:
+        return "manager"
+    if command == "backup":
+        return "root"
+    if command == "tls":
+        sub = args[1] if len(args) > 1 else ""
+        if sub in ("status", "renew"):
+            return "root"
+        if sub == "init":
+            return "oneshot"
+        raise UsageError("tls: use init, renew ou status")
+    if command == "restore":
+        return "oneshot"
+    raise UsageError(f"comando desconhecido: {command}")
+
+
+def exec_argv(args: list[str], *, root: bool) -> list[str]:
+    user = "root" if root else "tsm-manager"
+    return [DOCKER, "exec", "-i", "-u", user, CONTAINER, MANAGER_BIN, *args,
+            "--config", CONFIG]
+
+
+def oneshot_argv(args: list[str], env: dict[str, str]) -> list[str]:
+    image = env.get("TSM_IMAGE", "")
+    if not image:
+        raise UsageError(f"TSM_IMAGE vazio em {ENV_FILE}; rode 'tsm-host image'")
+    mounts = ["-v", f"{STATE}:/srv/ts"]
+    args = list(args)
+    if args[0] == "restore":
+        if len(args) < 2 or args[1].startswith("-"):
+            raise UsageError("restore: informe o arquivo do backup")
+        archive = host_path(args[1])
+        if archive == STATE or archive.startswith(STATE + "/"):
+            raise UsageError(f"o arquivo do backup não pode ficar dentro de {STATE}")
+        directory, name = posixpath.split(archive)
+        mounts += ["-v", f"{directory}:{RESTORE_MOUNT}:ro"]
+        args[1] = f"{RESTORE_MOUNT}/{name}"
+    return [DOCKER, "run", "--rm", "-i", "--pull", "never", "--network", "none",
+            "--cap-drop", "ALL", *shlex.split(env.get("TSM_CAP_ARGS", "")), *mounts,
+            "--entrypoint", MANAGER_BIN, image, *args, "--config", CONFIG]
+
+
+def host_path(path: str) -> str:
+    return posixpath.normpath(path if posixpath.isabs(path)
+                              else posixpath.join(os.getcwd().replace(os.sep, "/"), path))
+
+
+def init_project_plan(args: list[str]) -> Plan:
+    """``--from <diretório do host>`` copiado para um temporário no contêiner."""
+    args = list(args)
+    source = None
+    for i, arg in enumerate(args):
+        if arg == "--from" and i + 1 < len(args):
+            source, index, joined = args[i + 1], i + 1, False
+            break
+        if arg.startswith("--from="):
+            source, index, joined = arg.split("=", 1)[1], i, True
+            break
+    if not source:
+        raise UsageError("init-project: informe --from <diretório do host>")
+    inside = f"/tmp/tsm-init-{uuid.uuid4().hex[:12]}"
+    args[index] = f"--from={inside}" if joined else inside
+    root = [DOCKER, "exec", "-u", "root", CONTAINER]
+    return Plan([[DOCKER, "cp", f"{host_path(source)}/.", f"{CONTAINER}:{inside}"],
+                 [*root, "chmod", "-R", "a+rX", inside],
+                 exec_argv(args, root=False)],
+                cleanup=[*root, "rm", "-rf", inside])
+
+
+def running() -> bool:
+    r = subprocess.run([DOCKER, "container", "inspect", "-f", "{{.State.Running}}",
+                        CONTAINER], capture_output=True, text=True, check=False)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def read_env_file() -> str | None:
+    try:
+        with open(ENV_FILE, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def build(args: list[str], *, is_running: bool, env_text: str | None) -> Plan:
+    mode = mode_of(args)
+    if mode == "oneshot":
+        if is_running:
+            raise UsageError(f"'{' '.join(args[:2])}' exige o serviço parado: "
+                             "systemctl stop tsm-server", EXIT_REFUSED)
+        if env_text is None:
+            raise UsageError(f"{ENV_FILE} ausente; rode 'tsm-host install'")
+        return Plan([oneshot_argv(args, read_env(env_text))])
+    if not is_running:
+        raise UsageError("contêiner tsm-server parado: systemctl start tsm-server")
+    if args[0] == "init-project":
+        return init_project_plan(args)
+    return Plan([exec_argv(args, root=mode == "root")])
+
+
+def execute(plan: Plan) -> int:
+    code = 0
+    try:
+        for argv in plan.steps:
+            code = subprocess.run(argv, check=False).returncode
+            if code != 0:
+                break
+    finally:
+        if plan.cleanup:
+            subprocess.run(plan.cleanup, check=False)
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if os.geteuid() != 0:
+            raise UsageError("rode como root (sudo tsm-server-cli …)")
+        plan = build(args, is_running=running(), env_text=read_env_file())
+    except UsageError as exc:
+        print(f"tsm-server-cli: {exc}", file=sys.stderr)
+        return exc.code
+    return execute(plan)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

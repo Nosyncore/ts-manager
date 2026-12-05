@@ -1,0 +1,232 @@
+# Servidor do TS Manager na VM
+
+Procedimento de instalação do servidor num host Ubuntu 24.04 `aarch64` (a VM), feito a
+partir de um PC com o repositório e o acesso administrativo à VM por um alias SSH pessoal
+(nos exemplos, `ts-dev`). O servidor roda num contêiner (`tsm-server`) com o sshd das
+contas de dispositivo, o helper de provisionamento e o Manager; o estado fica em
+`/srv/tsm` no host. O sshd de administração do host e as regras de firewall do host não
+são alterados.
+
+Os comandos com `<` rodam no **Git Bash** (o PowerShell 5.1 não redireciona a entrada
+padrão assim). Todo `ssh` ao host usa `-o UpdateHostKeys=no`, para não alterar o
+`known_hosts` pessoal.
+
+## O que fica no host
+
+| Item | Origem |
+|---|---|
+| Docker Engine (`docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`) nas versões fixadas em `tsm-host`, com `apt-mark hold` | `tsm-host docker` |
+| `/etc/apt/keyrings/docker.asc`, `/etc/apt/sources.list.d/docker.sources`, `/etc/docker/daemon.json` | `tsm-host docker` |
+| `/srv/tsm` (estado), `/srv/tsm/etc/manager.json` (config inicial) | `tsm-host install` |
+| `/etc/systemd/system/tsm-server.service`, `tsm-backup.service`, `tsm-backup.timer` | `tsm-host install` |
+| `/etc/default/tsm-server` (imagem, imagem anterior, endereço das portas, capacidades) | `tsm-host install` e `image` |
+| `/usr/local/sbin/tsm-server-cli` | `tsm-host install` |
+| imagem `tsm-server:<versão>-<commit>` (e a anterior) | `tsm-host image` |
+| `/var/lib/tsm-host/installed.json` (o que foi instalado, para o `uninstall`) | `tsm-host` |
+
+As portas 443 (API, HTTPS) e 2222 (SSH dos dispositivos) são publicadas pelo Docker no
+endereço de `TSM_BIND` (`127.0.0.1` até a exposição). As portas publicadas pelo Docker
+não passam pela cadeia `INPUT` do `iptables`: com elas no endereço externo, a barreira é a
+lista de segurança da nuvem.
+
+## Pré-requisitos
+
+- Acesso administrativo ao host com `sudo` sem senha e a chave de host já confiada no
+  `known_hosts` pessoal (em dúvida, conferir o fingerprint pelo console do provedor).
+- No PC: o repositório num commit limpo, Git e o OpenSSH do Git for Windows.
+- No host: saída para `download.docker.com`, Docker Hub, `github.com` (release do Mutagen)
+  e PyPI.
+
+## 1. Levantamento (só leitura)
+
+```bash
+ssh -o UpdateHostKeys=no ts-dev 'sudo python3 -I - check' < deploy/server/tsm-host > check-antes.txt
+```
+
+Nada é gravado no host. A saída é a linha de base para conferir cada etapa seguinte. No
+console do provedor, conferir as regras de entrada (só a 22) e se o IPv4 público é
+reservado ou efêmero (um IPv4 efêmero muda se a instância for recriada; ver "Troca do
+IPv4").
+
+## 2. Arquivo do commit
+
+```bash
+git archive --format=tar <commit> > tsm-<commit>.tar
+sha256sum tsm-<commit>.tar
+scp -o UpdateHostKeys=no tsm-<commit>.tar ts-dev:/var/tmp/
+ssh -o UpdateHostKeys=no ts-dev 'sha256sum /var/tmp/tsm-<commit>.tar && mkdir /var/tmp/tsm-<commit> && tar -x -C /var/tmp/tsm-<commit> -f /var/tmp/tsm-<commit>.tar'
+```
+
+Os comandos seguintes rodam no host, a partir de `/var/tmp/tsm-<commit>`.
+
+## 3. Docker
+
+```bash
+sudo python3 -I deploy/server/tsm-host docker --dry-run
+sudo python3 -I deploy/server/tsm-host docker
+```
+
+Recusa (código 3) sem alterar nada se houver Docker de outra origem ou versão, pacotes
+conflitantes, `/var/lib/docker` existente ou um `daemon.json` diferente; a remoção de um
+Docker preexistente é decisão do operador. O `daemon.json` liga o `live-restore` e limita
+os logs dos contêineres (`local`, 10 MiB × 3). Ninguém entra no grupo `docker`: os
+comandos usam `sudo`.
+
+**Desfazer:** `sudo python3 -I deploy/server/tsm-host uninstall docker` (remove pacotes,
+arquivos, dados do Docker, o grupo `docker`, as cadeias `DOCKER*` do `iptables` e devolve o
+`ip_forward` anterior; recusa enquanto o servidor estiver instalado).
+
+## 4. Host
+
+```bash
+sudo python3 -I deploy/server/tsm-host install --ssh-host <endereço SSH dos PCs> --project <projeto> --dry-run
+sudo python3 -I deploy/server/tsm-host install --ssh-host <endereço SSH dos PCs> --project <projeto>
+```
+
+Recusa usuário ou grupo do host com ID 19000–19003 ou dentro de `provisioner.uid_range`
+(20000–29999), `/srv/tsm` de outro dono ou com escrita de grupo/outros e arquivos
+existentes com outro conteúdo (`--replace-units` troca units e `tsm-server-cli` de uma
+versão anterior; `--keep-config` mantém a config existente). As units passam por
+`systemd-analyze verify` antes do `daemon-reload`; o serviço fica habilitado, sem iniciar.
+
+**Desfazer:** `sudo python3 -I deploy/server/tsm-host uninstall host` (para e remove units,
+`tsm-server-cli`, `/etc/default/tsm-server` e as imagens; mantém `/srv/tsm`). Com
+`--remove-state --confirm /srv/tsm`, apaga também o estado, se foi criado pelo `tsm-host`.
+
+## 5. Imagem
+
+```bash
+sudo python3 -I deploy/server/tsm-host image /var/tmp/tsm-<commit>.tar --sha256 <hash>
+```
+
+Confere o hash, extrai num diretório temporário em `/var/tmp` (removido no fim), baixa o
+agente do Mutagen da release oficial conferindo os hashes fixados no repositório, constrói
+`tsm-server:<versão>-<commit>` e confere o rótulo com o commit. A imagem em uso passa a
+ser a nova e a anterior fica registrada; imagens mais antigas são removidas. O serviço não
+reinicia sozinho.
+
+**Voltar para a imagem anterior:** `sudo python3 -I deploy/server/tsm-host image
+--use-previous` e `sudo systemctl restart tsm-server`.
+
+## 6. Certificado e subida
+
+O contêiner não sobe sem o certificado (a unit desiste depois de cinco tentativas em
+300 s; `journalctl -u tsm-server` mostra a instrução). Com o serviço parado:
+
+```bash
+sudo tsm-server-cli tls init --ip <IPv4 público> --ip 127.0.0.1
+sudo tsm-server-cli tls status
+sudo systemctl reset-failed tsm-server
+sudo systemctl start tsm-server
+curl --cacert /srv/tsm/tls/ca.crt https://127.0.0.1/health
+```
+
+O `127.0.0.1` no certificado permite usar o Manager pelo túnel de administração (seção 8).
+
+### Distribuição da CA
+
+```bash
+ssh -o UpdateHostKeys=no ts-dev 'sudo cat /srv/tsm/tls/ca.crt' > manager-ca.crt
+ssh -o UpdateHostKeys=no ts-dev 'sudo tsm-server-cli tls status'
+```
+
+O fingerprint mostrado pelo `tls status` é comparado com o que o `tsm enroll --ca-file
+manager-ca.crt` mostra no PC. O `ca.crt` vai para os PCs junto com o convite; o
+fingerprint, por outro canal.
+
+### Chave da CA fora da VM
+
+A chave da CA (`/srv/tsm/tls/ca/ca.key`, só root) não entra no backup. Uma cópia fica com
+o operador, fora da VM:
+
+```bash
+ssh -o UpdateHostKeys=no ts-dev 'sudo cat /srv/tsm/tls/ca/ca.key' > ca.key
+ssh -o UpdateHostKeys=no ts-dev 'sudo sha256sum /srv/tsm/tls/ca/ca.key'
+sha256sum ca.key
+```
+
+No Windows, restringir a ACL do arquivo ao usuário (`icacls ca.key /inheritance:r
+/grant:r "%USERNAME%:F"`). Quem tem essa chave emite certificados aceitos pelos PCs.
+
+## 7. Projeto e administrador
+
+```bash
+sudo tsm-server-cli init-project --project <projeto> --from <diretório do host com a revisão inicial>
+sudo tsm-server-cli bootstrap-admin --project <projeto> --json
+```
+
+O `tsm-server-cli` roda os comandos do Manager no contêiner como `tsm-manager` (`backup` e
+`tls status`/`renew` como root; `tls init` e `restore` num contêiner de uma vez, com o
+serviço parado) e acrescenta o `--config`. No `init-project`, o `--from` é um diretório
+do host, copiado para um temporário no contêiner.
+
+## 8. Túnel de administração
+
+Com as portas só em `127.0.0.1` do host, o PC chega à API e ao SSH dos dispositivos por um
+túnel:
+
+```bash
+ssh -o UpdateHostKeys=no -o ExitOnForwardFailure=yes -N -L 127.0.0.1:8443:127.0.0.1:443 -L 127.0.0.1:2222:127.0.0.1:2222 ts-dev
+```
+
+A URL do Manager fica `https://127.0.0.1:8443`, e o endereço SSH dos dispositivos na
+config do Manager precisa ser `127.0.0.1` porta 2222 enquanto o acesso for só pelo túnel.
+
+## 9. Logs
+
+- `journalctl -u tsm-server`: saída do contêiner (linhas `request` e `event` do Manager,
+  sshd, recusas do gate e linhas do helper e do `sudo`, com o UID de quem as gerou);
+- `sudo docker logs tsm-server`: a mesma saída, limitada pelo `daemon.json`;
+- `/srv/tsm/manager/logs/provision.log`: o helper de provisionamento.
+
+## 10. Backup
+
+```bash
+sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup
+sudo systemctl start tsm-backup.service
+systemctl list-timers tsm-backup.timer
+```
+
+O timer roda o backup todo dia às 04:00 (com até 30 min de atraso aleatório), mantém os 7
+mais recentes em `/srv/tsm/backups` e repete um backup perdido com a VM desligada.
+
+**Cópia para o PC** (o arquivo leva a chave de host SSH, a chave TLS do servidor e o
+banco, sem cifra; guardar no perfil do operador):
+
+```bash
+ssh -o UpdateHostKeys=no ts-dev 'sudo cat /srv/tsm/backups/<arquivo>.tar' > <arquivo>.tar
+ssh -o UpdateHostKeys=no ts-dev 'sudo cat /srv/tsm/backups/<arquivo>.tar.sha256' > <arquivo>.tar.sha256
+sha256sum -c <arquivo>.tar.sha256
+```
+
+Conferência do arquivo sem restaurar: `tsm-manager restore <arquivo> --config <config>
+--check` num contêiner da mesma imagem.
+
+## Firewall do host
+
+O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
+`netfilter-persistent` instalado:
+
+- nunca rodar `netfilter-persistent save` com o Docker ativo (gravaria as regras do Docker
+  no `rules.v4`, restauradas no boot antes do Docker);
+- depois de qualquer `netfilter-persistent reload`, rodar `sudo systemctl restart docker`:
+  o reload refaz a tabela `filter` a partir do `rules.v4` e apaga as cadeias do Docker
+  nela; as regras de DNAT continuam, mas o `REJECT` do `FORWARD` passa a barrar as portas
+  publicadas até o Docker recriar as cadeias.
+
+## Reinícios
+
+- Um reinício do `dockerd` (atualização do Docker, `systemctl restart docker`) encerra o
+  `docker run` da unit, e o systemd recria o contêiner.
+- O Docker só é atualizado por este procedimento (pacotes retidos com `apt-mark hold` e
+  fora das atualizações automáticas do Ubuntu).
+
+## Troca do IPv4
+
+Se o IPv4 público mudar (instância recriada): `sudo tsm-server-cli tls renew --ip <novo>
+--ip 127.0.0.1` com a mesma CA, o endereço SSH na config do Manager e a URL nos PCs.
+
+## Desfazer tudo
+
+Na ordem inversa: timer e backups, `tsm-host uninstall host --remove-state --confirm
+/srv/tsm`, `tsm-host uninstall docker`, e o `check` comparado com o da seção 1.

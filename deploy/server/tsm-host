@@ -1,0 +1,1216 @@
+#!/usr/bin/python3 -I
+"""tsm-host: instalação do servidor do TS Manager no host (Ubuntu 24.04, como root).
+
+Uso:
+    tsm-host check
+        levantamento só de leitura (sistema, disco, Docker, atualizações automáticas,
+        portas, firewall, IDs, sshd, journald, units, saída para a internet); nada é
+        gravado. Pode ser enviado pela entrada padrão:
+        ssh <alias> 'sudo python3 -I - check' < deploy/server/tsm-host
+    tsm-host docker [--allow-arch] [--dry-run]
+        Docker Engine pelo repositório oficial, nas versões fixadas abaixo, com
+        apt-mark hold e /etc/docker/daemon.json gravado antes da instalação
+    tsm-host install (--ssh-host H --project P [--project …] [--ssh-port N] | --keep-config)
+                     [--bind IP] [--enable-backup] [--replace-units] [--allow-arch] [--dry-run]
+        /srv/tsm, config inicial do Manager, units, tsm-server-cli e /etc/default/tsm-server
+    tsm-host image <arquivo.tar> --sha256 <hash> [--dry-run]
+        imagem tsm-server:<versão>-<commit> a partir de um git archive do commit
+    tsm-host image --use-previous [--dry-run]
+        volta para a imagem anterior (troca TSM_IMAGE e TSM_PREVIOUS_IMAGE)
+    tsm-host uninstall host [--remove-state --confirm /srv/tsm] [--dry-run]
+    tsm-host uninstall docker [--dry-run]
+        desfazem só o que este programa instalou (lista em /var/lib/tsm-host/installed.json)
+
+Tudo é conferido antes da primeira alteração; o que existe com outro conteúdo é recusado,
+nunca sobrescrito em silêncio. Nada aqui mexe no sshd do host nem nas regras do firewall
+(o Docker cria as cadeias dele; o uninstall docker as remove).
+
+Códigos: 0 ok (ou nada a fazer), 1 falha de uma operação, 2 uso inválido ou sem root,
+3 recusado (estado do host diferente do esperado).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import stat as stat_mod
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_REFUSED = 0, 1, 2, 3
+
+STATE = "/srv/tsm"
+STATE_ETC = f"{STATE}/etc"
+CONFIG = f"{STATE_ETC}/manager.json"
+MANAGER_GID = 19000
+FIXED_IDS = (19000, 19001, 19002, 19003)
+DEFAULT_UID_RANGE = (20000, 29999)
+PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+ENV_FILE = "/etc/default/tsm-server"
+UNIT_DIR = "/etc/systemd/system"
+UNITS = ("tsm-server.service", "tsm-backup.service", "tsm-backup.timer")
+SERVICE = "tsm-server.service"
+TIMER = "tsm-backup.timer"
+CLI_NAME = "tsm-server-cli"
+CLI_PATH = f"/usr/local/sbin/{CLI_NAME}"
+RECORD_DIR = "/var/lib/tsm-host"
+RECORD = f"{RECORD_DIR}/installed.json"
+
+DOCKER = "/usr/bin/docker"
+DOCKER_PACKAGES = {
+    "docker-ce": "5:29.10.1-1~ubuntu.24.04~noble",
+    "docker-ce-cli": "5:29.10.1-1~ubuntu.24.04~noble",
+    "containerd.io": "2.4.2-4~ubuntu.24.04~noble",
+    "docker-buildx-plugin": "0.39.1-1~ubuntu.24.04~noble",
+}
+CONFLICTING = ("docker.io", "docker-doc", "docker-compose", "docker-compose-v2",
+               "podman-docker", "containerd", "runc")
+DOCKER_REPO = "https://download.docker.com/linux/ubuntu"
+DOCKER_KEY_URL = f"{DOCKER_REPO}/gpg"
+DOCKER_KEY_FINGERPRINT = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+KEYRINGS = "/etc/apt/keyrings"
+KEYRING = f"{KEYRINGS}/docker.asc"
+SOURCES_DIR = "/etc/apt/sources.list.d"
+SOURCES = f"{SOURCES_DIR}/docker.sources"
+DOCKER_ETC = "/etc/docker"
+DAEMON_JSON = f"{DOCKER_ETC}/daemon.json"
+DOCKER_DATA = ("/var/lib/docker", "/var/lib/containerd")
+IP_FORWARD = "/proc/sys/net/ipv4/ip_forward"
+
+IMAGE_REPO = "tsm-server"
+REVISION_LABEL = "org.opencontainers.image.revision"
+BUILD_PARENT = "/var/tmp"
+ARCHES = {"aarch64": "linux_arm64", "x86_64": "linux_amd64"}
+PYTHON = "/usr/bin/python3"
+BASE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+APT_ENV = {**BASE_ENV, "DEBIAN_FRONTEND": "noninteractive"}
+WATCHED_IDS = (*FIXED_IDS, *range(DEFAULT_UID_RANGE[0], DEFAULT_UID_RANGE[1] + 1))
+REACH = ("https://download.docker.com", "https://registry-1.docker.io/v2/",
+         "https://github.com", "https://objects.githubusercontent.com",
+         "https://pypi.org/simple/", "https://files.pythonhosted.org")
+
+
+class Refused(Exception):
+    """Estado do host diferente do esperado: nada foi alterado (código 3)."""
+
+
+class Failed(Exception):
+    """Uma operação falhou (código 1)."""
+
+
+class UsageError(Exception):
+    """Uso inválido (código 2)."""
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    out: str = ""
+    err: str = ""
+
+
+@dataclass(frozen=True)
+class Stat:
+    kind: str  # dir, file, link, other
+    uid: int
+    gid: int
+    mode: int
+
+
+# ---------------------------------------------------------------- acesso ao host
+
+
+class Host:
+    """Operações no host. ``run`` só lê; ``change`` e as gravações alteram."""
+
+    dry_run = False
+
+    def __init__(self, out=None) -> None:
+        self.out = out or sys.stdout
+
+    def say(self, line: str) -> None:
+        print(line, file=self.out, flush=True)
+
+    def euid(self) -> int:
+        return os.geteuid()
+
+    def machine(self) -> str:
+        return os.uname().machine
+
+    def read(self, path: str) -> bytes | None:
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def lstat(self, path: str) -> Stat | None:
+        try:
+            st = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat_mod.S_ISLNK(st.st_mode):
+            kind = "link"
+        elif stat_mod.S_ISDIR(st.st_mode):
+            kind = "dir"
+        elif stat_mod.S_ISREG(st.st_mode):
+            kind = "file"
+        else:
+            kind = "other"
+        return Stat(kind, st.st_uid, st.st_gid, stat_mod.S_IMODE(st.st_mode))
+
+    def listdir(self, path: str) -> list[str] | None:
+        try:
+            return sorted(os.listdir(path))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def which(self, name: str) -> str | None:
+        return shutil.which(name, path=BASE_ENV["PATH"])
+
+    def _exec(self, argv: list[str], *, input: str | None, env: dict | None,
+              stream: bool) -> Result:
+        try:
+            if stream:
+                r = subprocess.run(argv, input=input, text=True, env=env or BASE_ENV,
+                                   check=False)
+                return Result(r.returncode)
+            r = subprocess.run(argv, input=input, capture_output=True, text=True,
+                               errors="replace", env=env or BASE_ENV, check=False)
+            return Result(r.returncode, r.stdout, r.stderr)
+        except FileNotFoundError:
+            return Result(127, "", f"{argv[0]}: não encontrado")
+
+    def run(self, argv: list[str], *, input: str | None = None,
+            env: dict | None = None) -> Result:
+        return self._exec(argv, input=input, env=env, stream=False)
+
+    def change(self, argv: list[str], *, input: str | None = None, env: dict | None = None,
+               stream: bool = False) -> Result:
+        return self._exec(argv, input=input, env=env, stream=stream)
+
+    def write(self, path: str, data: bytes, *, mode: int, uid: int = 0, gid: int = 0) -> None:
+        directory, name = os.path.split(path)
+        fd, tmp = tempfile.mkstemp(prefix=f".{name}.", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.chown(tmp, uid, gid)
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+    def mkdir(self, path: str, *, mode: int, uid: int = 0, gid: int = 0) -> None:
+        os.mkdir(path, mode)
+        os.chown(path, uid, gid)
+        os.chmod(path, mode)
+
+    def remove(self, path: str) -> None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def rmdir(self, path: str) -> None:
+        try:
+            os.rmdir(path)
+        except (FileNotFoundError, OSError):
+            pass
+
+    def rmtree(self, path: str) -> None:
+        shutil.rmtree(path, ignore_errors=True)
+
+    def mkdtemp(self, prefix: str, parent: str) -> str:
+        return tempfile.mkdtemp(prefix=prefix, dir=parent)
+
+    def extract(self, archive: str, dest: str) -> None:
+        os.makedirs(dest, mode=0o755)
+        with tarfile.open(archive) as tar:
+            tar.extractall(dest, filter="data")
+
+    def download(self, url: str) -> bytes:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.read()
+
+
+class DryRunHost:
+    """Lê do host real e só mostra o que alteraria."""
+
+    dry_run = True
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def _show(self, text: str) -> None:
+        self.inner.say(f"[dry-run] {text}")
+
+    def change(self, argv, *, input=None, env=None, stream=False) -> Result:
+        self._show(shlex.join(argv))
+        return Result(0)
+
+    def write(self, path, data, *, mode, uid=0, gid=0) -> None:
+        self._show(f"gravaria {path} ({len(data)} bytes, {uid}:{gid} {mode:04o})")
+
+    def mkdir(self, path, *, mode, uid=0, gid=0) -> None:
+        self._show(f"criaria {path}/ ({uid}:{gid} {mode:04o})")
+
+    def remove(self, path) -> None:
+        self._show(f"removeria {path}")
+
+    def rmdir(self, path) -> None:
+        self._show(f"removeria {path}/ se vazio")
+
+    def rmtree(self, path) -> None:
+        self._show(f"removeria {path}/ e o conteúdo")
+
+    def mkdtemp(self, prefix, parent) -> str:
+        return f"{parent}/{prefix}XXXXXX"
+
+    def extract(self, archive, dest) -> None:
+        self._show(f"extrairia {archive} em {dest}")
+
+
+class ReadOnlyHost(DryRunHost):
+    """Para o ``check``: qualquer alteração é um erro de programação."""
+
+    def _show(self, text: str) -> None:
+        raise AssertionError(f"check tentou alterar o host: {text}")
+
+
+# ---------------------------------------------------------------- utilidades
+
+
+def deploy_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def require_root(host) -> None:
+    if host.euid() != 0:
+        raise UsageError("rode como root (sudo)")
+
+
+def require_arch(host, allow_other: bool) -> str:
+    machine = host.machine()
+    if machine not in ARCHES:
+        raise Refused(f"arquitetura {machine} não suportada")
+    if machine != "aarch64" and not allow_other:
+        raise Refused(f"arquitetura {machine}; a VM é aarch64 (--allow-arch só para ensaio)")
+    return machine
+
+
+def os_release(host) -> dict[str, str]:
+    data = (host.read("/etc/os-release") or b"").decode("utf-8", "replace")
+    out = {}
+    for line in data.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            out[key.strip()] = value.strip().strip('"')
+    return out
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def engine_version(package_version: str) -> str:
+    """``5:29.10.1-1~ubuntu.24.04~noble`` → ``29.10.1``."""
+    return re.sub(r"^\d+:", "", package_version).split("-", 1)[0].split("~", 1)[0]
+
+
+def _is_installed(abbrev: str) -> bool:
+    """Estado do ``dpkg`` com o pacote instalado: ``ii``, ou ``hi`` quando retido."""
+    return len(abbrev) >= 2 and abbrev[1] == "i"
+
+
+def dpkg_installed(host, packages) -> dict[str, str]:
+    """Pacote → versão, só dos instalados (``ii``; ``hi`` com ``apt-mark hold``)."""
+    r = host.run(["dpkg-query", "-W", "-f", "${Package}\t${Version}\t${db:Status-Abbrev}\n",
+                  *packages])
+    out = {}
+    for line in r.out.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and _is_installed(parts[2]):
+            out[parts[0]] = parts[1]
+    return out
+
+
+def all_installed(host) -> set[str]:
+    r = host.run(["dpkg-query", "-W", "-f", "${Package}\t${db:Status-Abbrev}\n"])
+    return {line.split("\t")[0] for line in r.out.splitlines()
+            if line.count("\t") == 1 and _is_installed(line.split("\t")[1])}
+
+
+def accounts(host, path: str) -> list[tuple[str, int]]:
+    out = []
+    for line in (host.read(path) or b"").decode("utf-8", "replace").splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[2].isdigit():
+            out.append((parts[0], int(parts[2])))
+    return out
+
+
+def armored_fingerprint(text: bytes) -> str:
+    """Fingerprint v4 da primeira chave pública de um bloco OpenPGP em ASCII armor."""
+    lines = text.decode("ascii", "replace").splitlines()
+    try:
+        start = lines.index("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+    except ValueError:
+        raise Refused("chave do Docker sem bloco 'BEGIN PGP PUBLIC KEY BLOCK'") from None
+    body, in_headers = [], True
+    for line in lines[start + 1:]:
+        if line.startswith("-----END"):
+            break
+        if in_headers:
+            if not line.strip():
+                in_headers = False
+            elif ":" not in line:
+                in_headers = False
+                body.append(line)
+            continue
+        if line.startswith("="):
+            break
+        body.append(line.strip())
+    data = base64.b64decode("".join(body))
+    if not data or not data[0] & 0x80:
+        raise Refused("chave do Docker com pacote OpenPGP inválido")
+    first = data[0]
+    if first & 0x40:  # formato novo
+        tag, pos = first & 0x3F, 1
+        b0 = data[pos]
+        if b0 < 192:
+            length, pos = b0, pos + 1
+        elif b0 < 224:
+            length, pos = ((b0 - 192) << 8) + data[pos + 1] + 192, pos + 2
+        elif b0 == 255:
+            length, pos = int.from_bytes(data[pos + 1:pos + 5], "big"), pos + 5
+        else:
+            raise Refused("chave do Docker com tamanho parcial de pacote")
+    else:  # formato antigo
+        tag, ltype, pos = (first >> 2) & 0x0F, first & 0x03, 1
+        size = {0: 1, 1: 2, 2: 4}.get(ltype)
+        if size is None:
+            raise Refused("chave do Docker com tamanho indeterminado de pacote")
+        length, pos = int.from_bytes(data[pos:pos + size], "big"), pos + size
+    if tag != 6:
+        raise Refused(f"chave do Docker começa com o pacote {tag}, não com uma chave pública")
+    packet = data[pos:pos + length]
+    if len(packet) != length or not packet or packet[0] != 4:
+        raise Refused("chave do Docker não é uma chave OpenPGP v4")
+    return hashlib.sha1(b"\x99" + length.to_bytes(2, "big") + packet).hexdigest().upper()
+
+
+def read_env(host) -> dict[str, str] | None:
+    data = host.read(ENV_FILE)
+    if data is None:
+        return None
+    out = {}
+    for line in data.decode("utf-8").splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            out[key.strip()] = value.strip()
+    return out
+
+
+def render_env(image: str, previous: str, bind: str, cap_args: str) -> bytes:
+    return ("# Gerado por tsm-host (install e image); lido por tsm-server.service e "
+            "tsm-server-cli.\n"
+            f"TSM_IMAGE={image}\nTSM_PREVIOUS_IMAGE={previous}\nTSM_BIND={bind}\n"
+            f"TSM_CAP_ARGS={cap_args}\n").encode()
+
+
+def capability_args(text: str) -> str:
+    names = []
+    for line in text.splitlines():
+        name = line.split("#", 1)[0].strip()
+        if name:
+            if not re.fullmatch(r"[A-Z_]+", name):
+                raise Refused(f"capacidade inválida em capabilities: {name!r}")
+            names.append(name)
+    if not names:
+        raise Refused("capabilities sem nenhuma capacidade")
+    return " ".join(f"--cap-add {n}" for n in names)
+
+
+def load_record(host) -> dict:
+    data = host.read(RECORD)
+    if data is None:
+        return {"format": 1}
+    record = json.loads(data)
+    if record.get("format") != 1:
+        raise Refused(f"{RECORD} em formato desconhecido")
+    return record
+
+
+def save_record(host, record: dict) -> None:
+    """Grava o registro; sem nada instalado, remove o arquivo e o diretório."""
+    if not any(k in record for k in ("docker", "host")):
+        host.remove(RECORD)
+        host.rmdir(RECORD_DIR)
+        return
+    if host.lstat(RECORD_DIR) is None:
+        host.mkdir(RECORD_DIR, mode=0o700)
+    host.write(RECORD, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
+               mode=0o600)
+
+
+# ---------------------------------------------------------------- check
+
+
+class Report:
+    def __init__(self, host) -> None:
+        self.host = host
+
+    def section(self, name: str) -> None:
+        self.host.say(f"== {name}")
+
+    def item(self, key: str, text: str) -> None:
+        lines = text.rstrip("\n").splitlines()
+        if len(lines) == 1:
+            self.host.say(f"{key}: {lines[0]}")
+        else:
+            self.host.say(f"{key}:{'' if lines else ' (vazio)'}")
+            for line in lines:
+                self.host.say(f"  {line}")
+
+    def cmd(self, key: str, argv: list[str]) -> str:
+        r = self.host.run(argv)
+        text = r.out
+        if r.code != 0:
+            text = f"{text}[código {r.code}] {r.err.strip()}".strip()
+        self.item(key, text)
+        return r.out
+
+    def path(self, key: str, path: str) -> None:
+        st = self.host.lstat(path)
+        self.item(key, "ausente" if st is None
+                  else f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}")
+
+    def file(self, key: str, path: str, *, content: bool = True) -> None:
+        data = self.host.read(path)
+        if data is None:
+            self.item(key, "ausente")
+            return
+        self.item(f"{key} sha256", sha256(data))
+        if content:
+            self.item(key, data.decode("utf-8", "replace"))
+
+
+def _matching(text: str, pattern: str) -> str:
+    rx = re.compile(pattern)
+    return "\n".join(line for line in text.splitlines() if rx.search(line))
+
+
+def ubuntu_mirror(host) -> str | None:
+    for path in (f"{SOURCES_DIR}/ubuntu.sources", "/etc/apt/sources.list"):
+        text = (host.read(path) or b"").decode("utf-8", "replace")
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("URIs:"):
+                return line.split()[1]
+            if line.startswith("deb ") and "://" in line:
+                return next(w for w in line.split() if "://" in w)
+    return None
+
+
+def check(host) -> int:
+    rep = Report(host)
+    rel = os_release(host)
+    rep.section("sistema")
+    rep.item("os", rel.get("PRETTY_NAME", "?"))
+    rep.item("codinome", rel.get("VERSION_CODENAME", "?"))
+    rep.cmd("kernel", ["uname", "-srm"])
+    rep.item("python3", sys.version.split()[0])
+    rep.item("systemd", (host.run(["systemctl", "--version"]).out.splitlines() or ["?"])[0])
+    r = host.run(["ssh", "-V"])
+    rep.item("openssh", (r.err or r.out).strip())
+    rep.cmd("nproc", ["nproc"])
+    mem = (host.read("/proc/meminfo") or b"").decode().splitlines()
+    rep.item("memória", next((m for m in mem if m.startswith("MemTotal")), "?"))
+    rep.cmd("relógio", ["timedatectl", "show", "-p", "NTPSynchronized", "-p", "Timezone"])
+
+    rep.section("disco")
+    for target in ("/srv", "/var/lib"):
+        rep.cmd(f"montagem {target}", ["findmnt", "-no", "SOURCE,FSTYPE,OPTIONS", "--target",
+                                       target])
+    rep.cmd("espaço", ["df", "-B1", "--output=target,size,avail", "/", "/srv", "/var/lib"])
+    rep.path("/srv/tsm", STATE)
+
+    rep.section("docker")
+    for name in ("docker", "dockerd", "containerd"):
+        rep.item(f"no PATH {name}", host.which(name) or "ausente")
+    rep.cmd("pacotes", ["dpkg-query", "-W", "-f",
+                        "${Package} ${Version} ${db:Status-Abbrev}\n",
+                        *DOCKER_PACKAGES, *CONFLICTING])
+    rep.item("snap docker", "presente" if host.lstat("/snap/docker") else "ausente")
+    for path in (DOCKER_ETC, *DOCKER_DATA):
+        rep.path(path, path)
+    rep.file("daemon.json", DAEMON_JSON)
+    found = []
+    for name in host.listdir(SOURCES_DIR) or []:
+        text = (host.read(f"{SOURCES_DIR}/{name}") or b"").decode("utf-8", "replace")
+        if "docker" in text.lower() or "docker" in name.lower():
+            found.append(name)
+    rep.item("fontes apt do Docker", " ".join(found) or "nenhuma")
+    rep.item("keyrings", " ".join(host.listdir(KEYRINGS) or []) or "vazio ou ausente")
+    groups = dict(accounts(host, "/etc/group"))
+    rep.item("grupo docker", str(groups["docker"]) if "docker" in groups else "ausente")
+    rep.cmd("pacotes retidos", ["apt-mark", "showhold"])
+
+    rep.section("atualizações automáticas")
+    dump = host.run(["apt-config", "dump"]).out
+    rep.item("unattended-upgrades", _matching(
+        dump, r"^(Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)|APT::Periodic)"))
+    nr = []
+    for path in ["/etc/needrestart/needrestart.conf",
+                 *[f"/etc/needrestart/conf.d/{n}"
+                   for n in host.listdir("/etc/needrestart/conf.d") or []]]:
+        text = (host.read(path) or b"").decode("utf-8", "replace")
+        for line in text.splitlines():
+            if (not line.lstrip().startswith("#")
+                    and re.search(r"nrconf\{restart\}|override_rc|docker|containerd", line)):
+                nr.append(f"{path}: {line.strip()}")
+    rep.item("needrestart", "\n".join(nr) or "sem configuração relevante")
+
+    rep.section("portas")
+    rep.cmd("tcp", ["ss", "-Hlntup"])
+    rep.cmd("udp", ["ss", "-Hlnup"])
+
+    rep.section("firewall")
+    rep.cmd("iptables", ["iptables", "-V"])
+    rep.cmd("filter", ["iptables", "-S"])
+    rep.cmd("nat", ["iptables", "-t", "nat", "-S"])
+    rep.cmd("ip6 filter", ["ip6tables", "-S"])
+    rep.cmd("persistência", ["dpkg-query", "-W", "-f",
+                             "${Package} ${Version} ${db:Status-Abbrev}\n",
+                             "iptables-persistent", "netfilter-persistent"])
+    rep.cmd("netfilter-persistent", ["systemctl", "is-enabled", "netfilter-persistent"])
+    rep.item("plugins", " ".join(host.listdir("/usr/share/netfilter-persistent/plugins.d")
+                                 or []) or "ausente")
+    rep.file("rules.v4", "/etc/iptables/rules.v4")
+    rep.file("rules.v6", "/etc/iptables/rules.v6")
+    rep.item("ip_forward", (host.read(IP_FORWARD) or b"?").decode().strip())
+    rep.item("ipv6 forwarding", (host.read("/proc/sys/net/ipv6/conf/all/forwarding")
+                                 or b"?").decode().strip())
+    rep.item("docker0", "presente" if host.lstat("/sys/class/net/docker0") else "ausente")
+
+    rep.section("ids")
+    for label, path in (("passwd", "/etc/passwd"), ("group", "/etc/group")):
+        hits = [f"{n}:{i}" for n, i in accounts(host, path)
+                if i in WATCHED_IDS or n.startswith("tsm-") or n == "docker"]
+        rep.item(label, " ".join(hits) or "nenhum")
+    login = (host.read("/etc/login.defs") or b"").decode("utf-8", "replace")
+    rep.item("login.defs", _matching(login, r"^\s*(UID_MIN|UID_MAX|SYS_UID_MAX|GID_MIN|"
+                                            r"GID_MAX|SYS_GID_MAX)\b"))
+    rep.file("subuid", "/etc/subuid")
+    rep.file("subgid", "/etc/subgid")
+
+    rep.section("instalação tsm-poc")
+    rep.item("contas tsm-poc", " ".join(n for n, _ in accounts(host, "/etc/passwd")
+                                        if n.startswith("tsm-poc")) or "nenhuma")
+    rep.path("/srv/ts-poc", "/srv/ts-poc")
+    sshd = (host.read("/etc/ssh/sshd_config") or b"").decode("utf-8", "replace")
+    rep.item("marcadores no sshd_config", "presentes" if "tsm-poc" in sshd else "ausentes")
+
+    rep.section("sshd do host")
+    rep.item("sshd_config sha256", sha256(host.read("/etc/ssh/sshd_config") or b""))
+    for name in host.listdir("/etc/ssh/sshd_config.d") or []:
+        rep.item(f"sshd_config.d/{name} sha256",
+                 sha256(host.read(f"/etc/ssh/sshd_config.d/{name}") or b""))
+
+    rep.section("journald")
+    conf = host.run(["systemd-analyze", "cat-config", "systemd/journald.conf"]).out
+    rep.item("config efetiva", _matching(conf, r"^\s*[A-Za-z]+=") or "padrão")
+    rep.path("/var/log/journal", "/var/log/journal")
+    rep.cmd("uso", ["journalctl", "--disk-usage"])
+
+    rep.section("systemd")
+    rep.cmd("units", ["systemctl", "list-unit-files", "--no-legend", "tsm-*", "docker*",
+                      "containerd*"])
+    rep.cmd("falhas", ["systemctl", "--failed", "--no-legend"])
+    for unit in (SERVICE, TIMER):
+        rep.cmd(f"ativo {unit}", ["systemctl", "is-active", unit])
+
+    rep.section("tsm")
+    rep.file("env", ENV_FILE)
+    rep.file("registro", RECORD)
+    rep.path(CLI_PATH, CLI_PATH)
+    if host.which("docker"):
+        rep.cmd("imagens", [DOCKER, "image", "ls", "--format",
+                            "{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}", IMAGE_REPO])
+        rep.cmd("contêineres", [DOCKER, "ps", "-a", "--format",
+                                "{{.Names}} {{.Image}} {{.Status}} {{.Ports}}"])
+
+    rep.section("saída para a internet")
+    mirror = ubuntu_mirror(host)
+    for url in (*REACH, *([mirror] if mirror else [])):
+        rep.cmd(url, ["curl", "-sS", "-o", "/dev/null", "-I", "--max-time", "10", "-w",
+                      "%{http_code}", url])
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- docker
+
+
+def sources_text(arch: str) -> bytes:
+    return (f"Types: deb\nURIs: {DOCKER_REPO}\nSuites: noble\nComponents: stable\n"
+            f"Architectures: {arch}\nSigned-By: {KEYRING}\n").encode()
+
+
+def _same_json(a: bytes, b: bytes) -> bool:
+    try:
+        return json.loads(a) == json.loads(b)
+    except ValueError:
+        return False
+
+
+def docker_install(host, args) -> int:
+    require_root(host)
+    require_arch(host, args.allow_arch)
+    if os_release(host).get("VERSION_CODENAME") != "noble":
+        raise Refused("o repositório fixado é o do Ubuntu 24.04 (noble)")
+    arch = host.run(["dpkg", "--print-architecture"]).out.strip()
+    daemon_json = (deploy_dir() / "daemon.json").read_bytes()
+    sources = sources_text(arch)
+
+    status = dpkg_installed(host, [*DOCKER_PACKAGES, *CONFLICTING])
+    conflicting = [p for p in CONFLICTING if p in status]
+    if conflicting:
+        raise Refused("pacotes conflitantes instalados: " + " ".join(conflicting)
+                      + " (remoção só por decisão do operador)")
+    other = [f"{p} {v}" for p, v in status.items()
+             if p in DOCKER_PACKAGES and v != DOCKER_PACKAGES[p]]
+    if other:
+        raise Refused("Docker em outra versão: " + ", ".join(other)
+                      + " (atualização só pelo procedimento)")
+    done = all(status.get(p) == v for p, v in DOCKER_PACKAGES.items())
+    if not done:
+        for path in DOCKER_DATA:
+            if host.listdir(path):
+                raise Refused(f"{path} já tem conteúdo sem o Docker fixado instalado")
+    current = host.read(DAEMON_JSON)
+    if current is not None and not _same_json(current, daemon_json):
+        raise Refused(f"{DAEMON_JSON} existe com outro conteúdo")
+    current_sources = host.read(SOURCES)
+    if current_sources is not None and current_sources != sources:
+        raise Refused(f"{SOURCES} existe com outro conteúdo")
+    for name in host.listdir(SOURCES_DIR) or []:
+        path = f"{SOURCES_DIR}/{name}"
+        if path != SOURCES and b"download.docker.com" in (host.read(path) or b""):
+            raise Refused(f"outra fonte apt do Docker: {path}")
+    if b"download.docker.com" in (host.read("/etc/apt/sources.list") or b""):
+        raise Refused("fonte do Docker em /etc/apt/sources.list")
+    dump = host.run(["apt-config", "dump"]).out
+    origins = _matching(dump, r"^Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)")
+    if "docker" in origins.lower():
+        raise Refused("o unattended-upgrades atualizaria o Docker: " + origins)
+    key = host.read(KEYRING)
+    new_key = key is None
+    if new_key:
+        key = host.download(DOCKER_KEY_URL)
+    found = armored_fingerprint(key)
+    if found != DOCKER_KEY_FINGERPRINT:
+        raise Refused(f"chave do Docker com fingerprint {found}, esperado "
+                      f"{DOCKER_KEY_FINGERPRINT}")
+    held = set(host.run(["apt-mark", "showhold"]).out.split())
+    if (done and current is not None and current_sources is not None and not new_key
+            and set(DOCKER_PACKAGES) <= held):
+        host.say("Docker já instalado nas versões fixadas; nada a fazer")
+        return EXIT_OK
+
+    record = load_record(host)
+    entry = record.get("docker") or {
+        "files": [], "dirs": [], "packages": [],
+        "ip_forward": (host.read(IP_FORWARD) or b"0").decode().strip(),
+        "docker_group_existed": "docker" in dict(accounts(host, "/etc/group"))}
+    before = all_installed(host)
+    created_dirs = [d for d in (KEYRINGS, DOCKER_ETC) if host.lstat(d) is None]
+    for d in created_dirs:
+        host.mkdir(d, mode=0o755)
+    entry["dirs"] = sorted(set(entry["dirs"]) | set(created_dirs))
+    created = []
+    if new_key:
+        host.write(KEYRING, key, mode=0o644)
+        created.append(KEYRING)
+    if current_sources is None:
+        host.write(SOURCES, sources, mode=0o644)
+        created.append(SOURCES)
+    if current is None:
+        host.write(DAEMON_JSON, daemon_json, mode=0o644)
+        created.append(DAEMON_JSON)
+    entry["files"] = sorted(set(entry["files"]) | set(created))
+    record["docker"] = entry
+    save_record(host, record)
+
+    steps = [["apt-get", "update"],
+             ["apt-get", "install", "-y", "--no-install-recommends",
+              *[f"{p}={v}" for p, v in DOCKER_PACKAGES.items()]],
+             ["apt-mark", "hold", *DOCKER_PACKAGES]]
+    for argv in steps:
+        if host.change(argv, env=APT_ENV, stream=True).code != 0:
+            raise Failed(f"{shlex.join(argv)} falhou")
+    if host.dry_run:
+        return EXIT_OK
+    added = sorted((all_installed(host) - before) | set(DOCKER_PACKAGES))
+    entry["packages"] = sorted(set(entry["packages"]) | set(added))
+    save_record(host, record)
+    verify_docker(host)
+    host.say("Docker instalado: " + ", ".join(f"{p} {v}" for p, v in DOCKER_PACKAGES.items()))
+    return EXIT_OK
+
+
+def verify_docker(host) -> None:
+    expected = engine_version(DOCKER_PACKAGES["docker-ce"])
+    r = host.run([DOCKER, "version", "--format", "{{.Server.Version}} {{.Client.Version}}"])
+    if r.code != 0 or r.out.split() != [expected, expected]:
+        raise Failed(f"docker version: esperado {expected} nos dois lados, veio "
+                     f"{(r.out or r.err).strip()!r}")
+    r = host.run([DOCKER, "info", "--format", "{{json .}}"])
+    try:
+        info = json.loads(r.out)
+    except ValueError:
+        raise Failed(f"docker info ilegível: {r.err.strip()}") from None
+    wanted = {"LiveRestoreEnabled": True, "LoggingDriver": "local", "CgroupVersion": "2"}
+    wrong = {k: info.get(k) for k, v in wanted.items() if info.get(k) != v}
+    if wrong:
+        raise Failed(f"docker info diferente do daemon.json: {wrong}")
+    held = set(host.run(["apt-mark", "showhold"]).out.split())
+    if not set(DOCKER_PACKAGES) <= held:
+        raise Failed("pacotes do Docker sem apt-mark hold")
+    host.say(f"docker {expected}, live-restore, log-driver local, cgroup v2, "
+             f"armazenamento {info.get('Driver')}")
+
+
+def _docker_chain_cleanup(host) -> None:
+    for tool in ("iptables", "ip6tables"):
+        for table in ("filter", "nat"):
+            r = host.run([tool, "-t", table, "-S"])
+            if r.code != 0:
+                continue
+            chains, jumps = [], []
+            for line in r.out.splitlines():
+                words = shlex.split(line)
+                if words[:1] == ["-N"] and words[1].startswith("DOCKER"):
+                    chains.append(words[1])
+                elif (words[:1] == ["-A"] and not words[1].startswith("DOCKER")
+                      and any(w.startswith("DOCKER") or w == "docker0" for w in words[2:])):
+                    jumps.append(words[1:])  # saltos para DOCKER* e regras da docker0
+            for rule in jumps:
+                host.change([tool, "-t", table, "-D", *rule])
+            for chain in chains:
+                host.change([tool, "-t", table, "-F", chain])
+            for chain in chains:
+                host.change([tool, "-t", table, "-X", chain])
+
+
+def docker_uninstall(host, args) -> int:
+    require_root(host)
+    record = load_record(host)
+    if record.get("host", {}).get("files"):
+        raise Refused("o servidor ainda está instalado; rode antes 'tsm-host uninstall host'")
+    entry = record.get("docker")
+    if not entry:
+        host.say("nenhum Docker instalado por tsm-host; nada a fazer")
+        return EXIT_OK
+    installed = all_installed(host)
+    packages = [p for p in entry["packages"] if p in installed]
+    if packages:
+        held = [p for p in DOCKER_PACKAGES if p in packages]
+        if held:
+            host.change(["apt-mark", "unhold", *held], env=APT_ENV)
+        if host.change(["apt-get", "purge", "-y", *packages], env=APT_ENV,
+                       stream=True).code != 0:
+            raise Failed("apt-get purge falhou; nada mais foi removido")
+    for path in entry["files"]:
+        host.remove(path)
+    for path in DOCKER_DATA:
+        if host.lstat(path) is not None:
+            host.rmtree(path)
+    for path in sorted(entry["dirs"], reverse=True):
+        host.rmdir(path)
+    if not entry["docker_group_existed"] and "docker" in dict(accounts(host, "/etc/group")):
+        host.change(["groupdel", "docker"])
+    _docker_chain_cleanup(host)
+    if host.lstat("/sys/class/net/docker0") is not None:
+        host.change(["ip", "link", "delete", "docker0"])
+    host.change(["sysctl", "-w", f"net.ipv4.ip_forward={entry['ip_forward']}"])
+    host.change(["apt-get", "update"], env=APT_ENV, stream=True)
+    record.pop("docker")
+    save_record(host, record)
+    host.say("Docker removido; confira com 'tsm-host check' contra a linha de base")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- install
+
+
+def manager_config(model: bytes, ssh_host: str, ssh_port: int, projects: list[str]) -> bytes:
+    data = json.loads(model)
+    data["ssh"]["host"] = ssh_host
+    data["ssh"]["port"] = ssh_port
+    data["projects"] = [{"id": p} for p in projects]
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _uid_range(config: bytes) -> tuple[int, int]:
+    try:
+        rng = json.loads(config).get("provisioner", {}).get("uid_range", DEFAULT_UID_RANGE)
+        return int(rng[0]), int(rng[1])
+    except (ValueError, TypeError, IndexError, AttributeError):
+        raise Refused(f"{CONFIG}: provisioner.uid_range ilegível") from None
+
+
+def _check_dir(host, path: str, *, exact: int | None) -> bool:
+    """True se o diretório existe e serve; False se não existe; recusa se diverge."""
+    st = host.lstat(path)
+    if st is None:
+        return False
+    if st.kind != "dir" or st.uid != 0:
+        raise Refused(f"{path}: esperado diretório de root, encontrado {st.kind} "
+                      f"{st.uid}:{st.gid} {st.mode:04o}")
+    if exact is not None and (st.gid != 0 or st.mode != exact):
+        raise Refused(f"{path}: esperado root:root {exact:04o}, encontrado "
+                      f"{st.uid}:{st.gid} {st.mode:04o}")
+    if st.mode & 0o022:
+        raise Refused(f"{path}: escrita para grupo ou outros ({st.mode:04o})")
+    return True
+
+
+def host_install(host, args) -> int:
+    require_root(host)
+    require_arch(host, args.allow_arch)
+    src = deploy_dir()
+    if args.keep_config:
+        if args.ssh_host or args.project:
+            raise UsageError("--keep-config não combina com --ssh-host/--project")
+    elif not args.ssh_host or not args.project:
+        raise UsageError("informe --ssh-host e ao menos um --project (ou --keep-config)")
+    for p in args.project or []:
+        if not PROJECT_RE.fullmatch(p):
+            raise UsageError(f"projeto inválido: {p!r}")
+    if not 1 <= args.ssh_port <= 65535:
+        raise UsageError("--ssh-port fora de 1-65535")
+    try:
+        bind = str(ipaddress.IPv4Address(args.bind))
+    except ValueError:
+        raise UsageError(f"--bind precisa ser um IPv4 literal: {args.bind!r}") from None
+
+    status = dpkg_installed(host, DOCKER_PACKAGES)
+    if any(status.get(p) != v for p, v in DOCKER_PACKAGES.items()) or not host.which("docker"):
+        raise Refused("Docker fixado ausente; rode antes 'tsm-host docker'")
+
+    existing_config = host.read(CONFIG)
+    if args.keep_config:
+        if existing_config is None:
+            raise Refused(f"--keep-config sem {CONFIG}")
+        config = existing_config
+    else:
+        config = manager_config((src / "manager.json").read_bytes(), args.ssh_host,
+                                args.ssh_port, args.project)
+    low, high = _uid_range(config)
+    watched = set(FIXED_IDS) | set(range(low, high + 1))
+    clashes = [f"{label} {name}:{num}"
+               for label, path in (("usuário", "/etc/passwd"), ("grupo", "/etc/group"))
+               for name, num in accounts(host, path) if num in watched]
+    if clashes:
+        raise Refused("IDs reservados ao contêiner já usados no host: " + ", ".join(clashes))
+
+    state_exists = _check_dir(host, STATE, exact=None)
+    etc_exists = _check_dir(host, STATE_ETC, exact=0o755)
+    if existing_config is not None:
+        st = host.lstat(CONFIG)
+        if st.kind != "file" or (st.uid, st.gid, st.mode) != (0, MANAGER_GID, 0o640):
+            raise Refused(f"{CONFIG}: esperado arquivo 0:{MANAGER_GID} 0640, encontrado "
+                          f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}")
+        if existing_config != config:
+            raise Refused(f"{CONFIG} existe com outro conteúdo (use --keep-config para "
+                          "mantê-lo)")
+
+    files = [(f"{UNIT_DIR}/{u}", (src / u).read_bytes(), 0o644) for u in UNITS]
+    files.append((CLI_PATH, (src / CLI_NAME).read_bytes(), 0o755))
+    plan, previous = [], {}
+    for path, data, mode in files:
+        old = host.read(path)
+        if old == data:
+            continue
+        if old is not None and not args.replace_units:
+            raise Refused(f"{path} existe com outro conteúdo (--replace-units para trocar)")
+        previous[path] = old
+        plan.append((path, data, mode))
+    env = read_env(host) or {}
+    cap_args = capability_args((src / "capabilities").read_text("utf-8"))
+    env_data = render_env(env.get("TSM_IMAGE", ""), env.get("TSM_PREVIOUS_IMAGE", ""), bind,
+                          cap_args)
+    old_env = host.read(ENV_FILE)
+
+    record = load_record(host)
+    entry = record.setdefault("host", {"files": [], "dirs": []})
+    if not state_exists:
+        host.mkdir(STATE, mode=0o755)
+        entry["dirs"].append(STATE)
+    if not etc_exists:
+        host.mkdir(STATE_ETC, mode=0o755)
+    if existing_config is None:
+        host.write(CONFIG, config, mode=0o640, gid=MANAGER_GID)
+    for path, data, mode in plan:
+        host.write(path, data, mode=mode)
+    if old_env != env_data:
+        host.write(ENV_FILE, env_data, mode=0o644)
+    new_files = [p for p, _, _ in plan if previous[p] is None]
+    if old_env is None:
+        new_files.append(ENV_FILE)
+    entry["files"] = sorted(set(entry["files"]) | set(new_files))
+    entry["dirs"] = sorted(set(entry["dirs"]))
+    save_record(host, record)
+
+    r = host.change(["systemd-analyze", "verify", *[f"{UNIT_DIR}/{u}" for u in UNITS]])
+    if r.code != 0 or r.err.strip():
+        for path, _, _ in plan:
+            if previous[path] is None:
+                host.remove(path)
+            else:
+                host.write(path, previous[path], mode=0o644 if path != CLI_PATH else 0o755)
+        entry["files"] = sorted(set(entry["files"]) - {p for p in new_files if p != ENV_FILE})
+        save_record(host, record)
+        raise Failed("systemd-analyze verify recusou as units (arquivos novos removidos):\n"
+                     + (r.out + r.err).strip())
+    for argv in (["systemctl", "daemon-reload"], ["systemctl", "enable", SERVICE],
+                 *([["systemctl", "enable", "--now", TIMER]] if args.enable_backup else [])):
+        if host.change(argv).code != 0:
+            raise Failed(f"{shlex.join(argv)} falhou")
+    host.say(f"host pronto: {STATE}, {len(plan)} arquivo(s) instalado(s), portas em {bind}"
+             + ("; backup diário ligado" if args.enable_backup else ""))
+    if not env.get("TSM_IMAGE"):
+        host.say("próximo: tsm-host image <arquivo.tar> --sha256 <hash>")
+    return EXIT_OK
+
+
+def host_uninstall(host, args) -> int:
+    require_root(host)
+    if args.remove_state and args.confirm != STATE:
+        raise UsageError(f"--remove-state exige --confirm {STATE}")
+    record = load_record(host)
+    entry = record.get("host")
+    if not entry:
+        host.say("nenhum servidor instalado por tsm-host; nada a fazer")
+        return EXIT_OK
+    env = read_env(host) or {}
+    host.change(["systemctl", "disable", "--now", TIMER])
+    host.change(["systemctl", "disable", "--now", SERVICE])
+    for path in entry["files"]:
+        if not path.startswith(STATE + "/"):
+            host.remove(path)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "reset-failed", SERVICE, "tsm-backup.service", TIMER])
+    images = [env.get("TSM_IMAGE"), env.get("TSM_PREVIOUS_IMAGE")]
+    for image in filter(None, images):
+        host.change([DOCKER, "image", "rm", image])
+    if any(images):
+        host.change([DOCKER, "builder", "prune", "-f"])
+    if args.remove_state:
+        if STATE in entry["dirs"]:
+            host.rmtree(STATE)
+        else:
+            host.say(f"{STATE} não foi criado por tsm-host; mantido")
+    elif host.lstat(STATE) is not None:
+        host.say(f"estado mantido em {STATE}")
+    record.pop("host")
+    save_record(host, record)
+    host.say("servidor removido do host")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- image
+
+
+def _member(tar: tarfile.TarFile, name: str) -> bytes:
+    try:
+        fh = tar.extractfile(name)
+    except KeyError:
+        fh = None
+    if fh is None:
+        raise Refused(f"arquivo sem {name}")
+    return fh.read()
+
+
+def image_build(host, args) -> int:
+    require_root(host)
+    env = read_env(host)
+    if env is None:
+        raise Refused(f"{ENV_FILE} ausente; rode antes 'tsm-host install'")
+    if not host.which("docker"):
+        raise Refused("Docker ausente")
+    if args.use_previous:
+        if args.archive or args.sha256:
+            raise UsageError("--use-previous não leva arquivo")
+        image, previous = env.get("TSM_IMAGE", ""), env.get("TSM_PREVIOUS_IMAGE", "")
+        if not previous:
+            raise Refused("não há imagem anterior registrada")
+        if host.run([DOCKER, "image", "inspect", previous]).code != 0:
+            raise Refused(f"imagem anterior {previous} não existe mais")
+        host.write(ENV_FILE, render_env(previous, image, env.get("TSM_BIND", "127.0.0.1"),
+                                        env.get("TSM_CAP_ARGS", "")), mode=0o644)
+        host.say(f"imagem em uso: {previous} (anterior: {image}); reinicie: "
+                 "systemctl restart tsm-server")
+        return EXIT_OK
+    if not args.archive or not args.sha256:
+        raise UsageError("informe <arquivo.tar> e --sha256")
+    if not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+        raise UsageError("--sha256 precisa de 64 dígitos hexadecimais")
+    data = host.read(args.archive)
+    if data is None:
+        raise Refused(f"{args.archive} não existe")
+    if sha256(data) != args.sha256:
+        raise Refused(f"SHA-256 de {args.archive} diferente do informado")
+    with tarfile.open(args.archive) as tar:
+        commit = tar.pax_headers.get("comment", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise Refused("arquivo sem o commit do git archive (gere com "
+                          "'git archive --format=tar <commit>')")
+        version = tomllib.loads(_member(tar, "server/pyproject.toml").decode())["project"][
+            "version"]
+        _member(tar, "deploy/server/Dockerfile")
+        _member(tar, "scripts/fetch_mutagen.py")
+    platform = ARCHES.get(host.machine())
+    if platform is None:
+        raise Refused(f"arquitetura {host.machine()} não suportada")
+    tag = f"{IMAGE_REPO}:{version}-{commit[:12]}"
+    host.say(f"commit {commit}, imagem {tag}")
+
+    tmp = host.mkdtemp("tsm-build.", BUILD_PARENT)
+    try:
+        src = f"{tmp}/src"
+        host.extract(args.archive, src)
+        py_env = {**BASE_ENV, "HOME": tmp,
+                  "PYTHONPATH": f"{src}/client/src:{src}/common/src"}
+        read_pin = ("import sys; from tsm_client.adapters.mutagen import pins; "
+                    "print(pins.AGENT_SHA256[sys.argv[1]])")
+        r = host.change([PYTHON, "-s", "-c", read_pin, platform], env=py_env)
+        pin = r.out.strip()
+        if r.code != 0 or (not host.dry_run and not re.fullmatch(r"[0-9a-f]{64}", pin)):
+            raise Failed(f"hash fixado do agente ilegível: {(r.out + r.err).strip()}")
+        agent = f"{src}/agent/mutagen-agent"
+        fetch = [PYTHON, "-s", f"{src}/scripts/fetch_mutagen.py", "--tools-dir",
+                 f"{tmp}/tools", "--platform", platform, "--agent", platform,
+                 "--agent-out", agent]
+        if host.change(fetch, env=py_env, stream=True).code != 0:
+            raise Failed("download ou conferência do agente do Mutagen falhou")
+        if not host.dry_run and sha256(host.read(agent) or b"") != pin:
+            raise Failed("agente extraído diferente do hash fixado")
+        build = [DOCKER, "build", "-f", f"{src}/deploy/server/Dockerfile",
+                 "--build-arg", f"AGENT_SHA256={pin or '<hash fixado>'}",
+                 "--build-arg", f"REVISION={commit}", "-t", tag, src]
+        if host.change(build, stream=True).code != 0:
+            raise Failed("docker build falhou")
+        if not host.dry_run:
+            r = host.run([DOCKER, "image", "inspect", "-f",
+                          f'{{{{index .Config.Labels "{REVISION_LABEL}"}}}}', tag])
+            if r.out.strip() != commit:
+                raise Failed(f"rótulo {REVISION_LABEL} = {r.out.strip()!r}, esperado {commit}")
+    finally:
+        host.rmtree(tmp)
+
+    image, previous = env.get("TSM_IMAGE", ""), env.get("TSM_PREVIOUS_IMAGE", "")
+    if image != tag:
+        previous, image = image or previous, tag
+        host.write(ENV_FILE, render_env(image, previous, env.get("TSM_BIND", "127.0.0.1"),
+                                        env.get("TSM_CAP_ARGS", "")), mode=0o644)
+    keep = {image, previous}
+    listed = host.run([DOCKER, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+                       IMAGE_REPO]).out.split()
+    for old in listed:
+        if old not in keep and not old.endswith(":<none>"):
+            host.change([DOCKER, "image", "rm", old])
+    host.say(f"imagem em uso: {image}" + (f" (anterior: {previous})" if previous else "")
+             + "; reinicie: systemctl restart tsm-server")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- linha de comando
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="tsm-host", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("check", help="levantamento só de leitura")
+    dk = sub.add_parser("docker", help="Docker Engine nas versões fixadas")
+    dk.add_argument("--allow-arch", action="store_true")
+    dk.add_argument("--dry-run", action="store_true")
+    ins = sub.add_parser("install", help="/srv/tsm, config inicial, units e tsm-server-cli")
+    ins.add_argument("--ssh-host")
+    ins.add_argument("--ssh-port", type=int, default=2222)
+    ins.add_argument("--project", action="append")
+    ins.add_argument("--keep-config", action="store_true")
+    ins.add_argument("--bind", default="127.0.0.1")
+    ins.add_argument("--enable-backup", action="store_true")
+    ins.add_argument("--replace-units", action="store_true")
+    ins.add_argument("--allow-arch", action="store_true")
+    ins.add_argument("--dry-run", action="store_true")
+    img = sub.add_parser("image", help="imagem a partir de um git archive")
+    img.add_argument("archive", nargs="?")
+    img.add_argument("--sha256")
+    img.add_argument("--use-previous", action="store_true")
+    img.add_argument("--dry-run", action="store_true")
+    un = sub.add_parser("uninstall", help="desfaz o que tsm-host instalou")
+    un.add_argument("part", choices=("host", "docker"))
+    un.add_argument("--remove-state", action="store_true")
+    un.add_argument("--confirm")
+    un.add_argument("--dry-run", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None, host=None) -> int:
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_USAGE if exc.code else EXIT_OK
+    host = host or Host()
+    if args.command == "check":
+        host = ReadOnlyHost(host)
+    elif getattr(args, "dry_run", False):
+        host = DryRunHost(host)
+    handlers = {"check": lambda h, a: check(h), "docker": docker_install,
+                "install": host_install, "image": image_build}
+    try:
+        if args.command == "check":
+            require_root(host)
+        if args.command == "uninstall":
+            if args.part == "docker" and (args.remove_state or args.confirm):
+                raise UsageError("--remove-state e --confirm são do uninstall host")
+            return (host_uninstall if args.part == "host" else docker_uninstall)(host, args)
+        return handlers[args.command](host, args)
+    except UsageError as exc:
+        host.say(f"uso inválido: {exc}")
+        return EXIT_USAGE
+    except Refused as exc:
+        host.say(f"recusado: {exc}")
+        return EXIT_REFUSED
+    except Failed as exc:
+        host.say(f"falha: {exc}")
+        return EXIT_FAILED
+    except (OSError, tarfile.TarError) as exc:
+        host.say(f"falha: {exc}")
+        return EXIT_FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

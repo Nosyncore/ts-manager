@@ -1,8 +1,9 @@
 """Arquivos da imagem do servidor (``deploy/server/``) conferidos sem Docker.
 
-Lista de capacidades, modelos de config, ``sudoers``, ``sshd_config``, ``Dockerfile`` e o
-lock das dependências precisam concordar entre si, com o helper, com o gate e com o
-entrypoint; o contêiner real é exercido pelas suítes ``ssh``.
+Lista de capacidades, modelos de config, ``sudoers``, ``sshd_config``, ``Dockerfile``, o
+lock das dependências, as units do host e o ``daemon.json`` precisam concordar entre si,
+com o helper, com o gate, com o entrypoint e com ``tsm-host``; o contêiner real é
+exercido pelas suítes ``ssh`` e as units, pelo ensaio do procedimento.
 """
 
 from __future__ import annotations
@@ -221,3 +222,60 @@ def test_backup_units_call_the_manager_inside_the_container():
     assert timer["Timer"] == {"OnCalendar": "*-*-* 04:00:00", "RandomizedDelaySec": "30min",
                               "Persistent": "true", "Unit": "tsm-backup.service"}
     assert timer["Install"]["WantedBy"] == "timers.target"
+
+
+def test_server_unit_runs_the_container_like_the_suites():
+    import shlex
+
+    service = unit_file("tsm-server.service")
+    unit, svc = service["Unit"], service["Service"]
+    assert unit["Requires"] == "docker.service" and "docker.service" in unit["After"]
+    assert (unit["StartLimitIntervalSec"], unit["StartLimitBurst"]) == ("300", "5")
+    assert svc["EnvironmentFile"] == "/etc/default/tsm-server"
+    assert svc["ExecStartPre"] == "-/usr/bin/docker rm -f tsm-server"
+    assert svc["ExecStop"] == "/usr/bin/docker stop -t 30 tsm-server"
+    assert (svc["Restart"], svc["RestartSec"]) == ("on-failure", "5")
+    argv = shlex.split(svc["ExecStart"])
+    assert argv[:9] == ["/usr/bin/docker", "run", "--rm", "--name", "tsm-server", "--pull",
+                        "never", "--cap-drop", "ALL"]
+    assert argv[9] == "$TSM_CAP_ARGS"  # sem chaves: o systemd separa as palavras
+    assert argv[10:12] == ["--sysctl", "net.ipv4.ip_unprivileged_port_start=0"]
+    published = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+    assert published == ["${TSM_BIND}:443:8443", "${TSM_BIND}:2222:22"]
+    model = json.loads((DEPLOY / "manager.json").read_text("utf-8"))
+    assert model["api"]["port"] == 8443
+    assert "EXPOSE 22 8443" in (DEPLOY / "Dockerfile").read_text("utf-8")
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-v"] == [
+        f"/srv/tsm:{ENTRYPOINT.ROOT}"]
+    assert argv[-1] == "${TSM_IMAGE}"
+    assert service["Install"]["WantedBy"] == "multi-user.target"
+    backup = shlex.split(unit_file("tsm-backup.service")["Service"]["ExecStart"])
+    assert backup[4] == argv[4]  # o backup roda no mesmo contêiner
+
+
+def test_host_tool_installs_the_units_and_the_wrapper():
+    from tests.unit.test_server_cli_wrapper import C as CLI
+    from tests.unit.test_server_host_tool import T as HOST
+
+    assert HOST.UNITS == ("tsm-server.service", "tsm-backup.service", "tsm-backup.timer")
+    for name in (*HOST.UNITS, HOST.CLI_NAME, "daemon.json", "capabilities", "manager.json"):
+        assert (DEPLOY / name).is_file(), name
+    assert HOST.ENV_FILE == CLI.ENV_FILE
+    assert HOST.STATE == CLI.STATE
+    assert HOST.CONFIG.replace(HOST.STATE, ENTRYPOINT.ROOT) == ENTRYPOINT.CONFIG_PATH
+    assert HOST.MANAGER_GID == FIXED_IDS["tsm-manager"]
+    assert set(HOST.FIXED_IDS) == set(FIXED_IDS.values())
+    assert HOST.DEFAULT_UID_RANGE == tuple(
+        json.loads((DEPLOY / "manager.json").read_text("utf-8"))["provisioner"]["uid_range"])
+
+
+def test_daemon_json_limits_the_logs_and_keeps_live_restore():
+    data = json.loads((DEPLOY / "daemon.json").read_text("utf-8"))
+    assert data == {"live-restore": True, "log-driver": "local",
+                    "log-opts": {"max-size": "10m", "max-file": "3"}}
+
+
+def test_server_deploy_files_use_lf():
+    for path in sorted(DEPLOY.iterdir()):
+        if path.is_file():
+            assert b"\r\n" not in path.read_bytes(), path.name
