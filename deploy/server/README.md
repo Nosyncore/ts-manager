@@ -74,7 +74,8 @@ comandos usam `sudo`.
 
 **Desfazer:** `sudo python3 -I deploy/server/tsm-host uninstall docker` (remove pacotes,
 arquivos, dados do Docker, o grupo `docker`, as cadeias `DOCKER*` do `iptables` e devolve o
-`ip_forward` anterior; recusa enquanto o servidor estiver instalado).
+`ip_forward` e a política do `FORWARD` anteriores, que o Docker troca para `DROP` ao ligar o
+encaminhamento; recusa enquanto o servidor estiver instalado).
 
 ## 4. Host
 

@@ -89,6 +89,7 @@ DOCKER_ETC = "/etc/docker"
 DAEMON_JSON = f"{DOCKER_ETC}/daemon.json"
 DOCKER_DATA = ("/var/lib/docker", "/var/lib/containerd")
 IP_FORWARD = "/proc/sys/net/ipv4/ip_forward"
+FORWARD_POLICIES = ("ACCEPT", "DROP")
 
 IMAGE_REPO = "tsm-server"
 REVISION_LABEL = "org.opencontainers.image.revision"
@@ -740,6 +741,7 @@ def docker_install(host, args) -> int:
     entry = record.get("docker") or {
         "files": [], "dirs": [], "packages": [],
         "ip_forward": (host.read(IP_FORWARD) or b"0").decode().strip(),
+        "forward_policy": forward_policies(host),
         "docker_group_existed": "docker" in dict(accounts(host, "/etc/group"))}
     before = all_installed(host)
     created_dirs = [d for d in (KEYRINGS, DOCKER_ETC) if host.lstat(d) is None]
@@ -799,6 +801,19 @@ def verify_docker(host) -> None:
              f"armazenamento {info.get('Driver')}")
 
 
+def forward_policies(host) -> dict[str, str]:
+    """Política da cadeia ``FORWARD`` no ``iptables`` e no ``ip6tables``: o Docker passa a do
+    IPv4 para ``DROP`` quando ele mesmo liga o ``ip_forward``."""
+    found = {}
+    for tool in ("iptables", "ip6tables"):
+        r = host.run([tool, "-t", "filter", "-S", "FORWARD"])
+        for line in r.out.splitlines() if r.code == 0 else []:
+            words = line.split()
+            if words[:2] == ["-P", "FORWARD"] and words[2:] and words[2] in FORWARD_POLICIES:
+                found[tool] = words[2]
+    return found
+
+
 def _docker_chain_cleanup(host) -> None:
     for tool in ("iptables", "ip6tables"):
         for table in ("filter", "nat"):
@@ -852,6 +867,16 @@ def docker_uninstall(host, args) -> int:
     if host.lstat("/sys/class/net/docker0") is not None:
         host.change(["ip", "link", "delete", "docker0"])
     host.change(["sysctl", "-w", f"net.ipv4.ip_forward={entry['ip_forward']}"])
+    current = forward_policies(host)
+    saved = entry.get("forward_policy")
+    if saved is None:  # registro anterior à anotação da política
+        host.say("política do FORWARD não anotada na instalação; atual: "
+                 + (", ".join(f"{t} {p}" for t, p in sorted(current.items())) or "ilegível")
+                 + "; para devolver a da linha de base: 'iptables -P FORWARD <política>'")
+    else:
+        for tool, policy in sorted(saved.items()):
+            if policy in FORWARD_POLICIES and current.get(tool) != policy:
+                host.change([tool, "-P", "FORWARD", policy])
     host.change(["apt-get", "update"], env=APT_ENV, stream=True)
     record.pop("docker")
     save_record(host, record)

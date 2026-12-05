@@ -206,6 +206,9 @@ def rehearsal(tmp_path_factory) -> Iterator[Rehearsal]:
             return state in ("running", "degraded")
 
         wait_until(booted, 180, 2, "systemd do ensaio")
+        # como na VM: encaminhamento desligado antes do Docker, que então troca a política
+        # do FORWARD para DROP ao ligá-lo
+        r.sh("sysctl -w net.ipv4.ip_forward=0")
         archive = tmp_path_factory.mktemp("archive") / "tsm.tar"
         commit, digest = worktree_archive(archive)
         docker("cp", str(archive), f"{r.name}:/var/tmp/tsm.tar")
@@ -229,6 +232,7 @@ def test_check_reads_the_host_as_a_baseline(rehearsal):
     assert base[("docker", "no PATH docker")] == "ausente"
     assert "REJECT" in base[("firewall", "rules.v4")]
     assert "netfilter-persistent" in base[("firewall", "persistência")]
+    assert base[("firewall", "ip_forward")] == "0"
     world["baseline"] = base
     print(f"\ncheck: {len(base)} itens; imagem do host em {world['host_image_s']} s")
 
@@ -242,6 +246,10 @@ def test_docker_install_dry_run_then_real_then_idempotent(rehearsal):
     world["docker_s"] = round(time.monotonic() - start)
     assert "docker 29.10.1, live-restore, log-driver local, cgroup v2" in out, out
     assert "nada a fazer" in rehearsal.tool("docker", "--allow-arch").stdout
+    record = json.loads(rehearsal.sh("cat /var/lib/tsm-host/installed.json").stdout)
+    assert record["docker"]["forward_policy"]["iptables"] == "ACCEPT", record
+    assert record["docker"]["ip_forward"] == "0"
+    assert "-P FORWARD DROP" in rehearsal.sh("iptables -S FORWARD").stdout
     print(f"\nDocker instalado em {world['docker_s']} s: {out.splitlines()[-1]}")
 
 

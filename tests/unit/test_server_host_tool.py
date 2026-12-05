@@ -101,6 +101,8 @@ class FakeHost:
     held: set = field(default_factory=set)
     images: dict = field(default_factory=dict)  # tag -> revisão
     codes: dict = field(default_factory=dict)   # prefixo do argv -> código
+    forward: dict = field(default_factory=lambda: {"iptables": "ACCEPT",
+                                                   "ip6tables": "ACCEPT"})
     downloads: int = 0
     dry_run = False
 
@@ -254,6 +256,7 @@ class FakeHost:
                 self.fs["/var/lib/docker"] = Node("dir", mode=0o710)
                 self.fs["/sys/class/net/docker0"] = Node("dir")
                 self.file(T.IP_FORWARD, b"1\n")
+                self.forward["iptables"] = "DROP"  # o Docker ao ligar o ip_forward
                 self.file("/etc/group", self.read("/etc/group") + b"docker:x:988:\n")
             if argv[1] == "purge":
                 for name in argv[3:]:
@@ -268,6 +271,11 @@ class FakeHost:
             out = argv[argv.index("--agent-out") + 1]
             self.file(out, AGENT)
             return T.Result(0)
+        if tool in ("iptables", "ip6tables") and argv[1:3] == ["-P", "FORWARD"]:
+            self.forward[tool] = argv[3]
+            return T.Result(0)
+        if tool in ("iptables", "ip6tables") and argv[3:5] == ["-S", "FORWARD"]:
+            return T.Result(0, f"-P FORWARD {self.forward[tool]}\n-A FORWARD -j DOCKER-USER\n")
         if tool in ("iptables", "ip6tables") and argv[3:4] == ["-S"]:
             if argv[2] == "nat":
                 return T.Result(0, "-P PREROUTING ACCEPT\n-N DOCKER\n"
@@ -276,7 +284,7 @@ class FakeHost:
                                    "MASQUERADE\n"
                                    "-A POSTROUTING -s 10.0.0.0/8 -j MASQUERADE\n"
                                    "-A DOCKER -i docker0 -j RETURN\n")
-            return T.Result(0, "-P FORWARD DROP\n-N DOCKER\n-N DOCKER-USER\n"
+            return T.Result(0, f"-P FORWARD {self.forward[tool]}\n-N DOCKER\n-N DOCKER-USER\n"
                                "-A FORWARD -j DOCKER-USER\n-A INPUT -j REJECT\n")
         return T.Result(0)
 
@@ -423,6 +431,7 @@ def test_docker_install_in_order_and_idempotent():
     assert "Architectures: arm64" in sources and f"Signed-By: {T.KEYRING}" in sources
     record = json.loads(host.read(T.RECORD))
     assert record["docker"]["ip_forward"] == "0"
+    assert record["docker"]["forward_policy"] == {"iptables": "ACCEPT", "ip6tables": "ACCEPT"}
     assert record["docker"]["docker_group_existed"] is False
     assert {"pigz", "iptables", *T.DOCKER_PACKAGES} <= set(record["docker"]["packages"])
     assert "docker 29.10.1, live-restore" in output(host)
@@ -518,11 +527,37 @@ def test_docker_uninstall_undoes_the_install():
     assert ["iptables", "-t", "filter", "-D", "INPUT", "-j", "REJECT"] not in host.changes
     assert ["ip", "link", "delete", "docker0"] in host.changes
     assert ["sysctl", "-w", "net.ipv4.ip_forward=0"] in host.changes
+    restore = ["iptables", "-P", "FORWARD", "ACCEPT"]
+    assert host.changes.index(restore) > host.changes.index(
+        ["sysctl", "-w", "net.ipv4.ip_forward=0"])
+    assert not any(c[:2] == ["ip6tables", "-P"] for c in host.changes)  # já estava igual
+    assert host.forward == {"iptables": "ACCEPT", "ip6tables": "ACCEPT"}
     for path in (T.KEYRING, T.SOURCES, T.DAEMON_JSON, "/var/lib/docker", "/etc/docker",
                  T.RECORD, T.RECORD_DIR):
         assert path not in host.fs, path
     assert set(before) - set(host.fs) == set()
     assert run(host, "uninstall", "docker") == 0 and "nada a fazer" in output(host)
+
+
+def test_docker_uninstall_keeps_and_reports_an_unrecorded_forward_policy():
+    host = FakeHost()
+    assert run(host, "docker") == 0
+    record = json.loads(host.read(T.RECORD))
+    del record["docker"]["forward_policy"]  # registro gravado antes da anotação
+    host.file(T.RECORD, json.dumps(record).encode(), mode=0o600)
+    host.changes.clear()
+    assert run(host, "uninstall", "docker") == 0, output(host)
+    assert not any(c[1:3] == ["-P", "FORWARD"] for c in host.changes if len(c) > 2)
+    assert host.forward["iptables"] == "DROP"
+    assert ("política do FORWARD não anotada na instalação; atual: ip6tables ACCEPT, "
+            "iptables DROP") in output(host)
+    assert "iptables -P FORWARD <política>" in output(host)
+
+
+def test_docker_dry_run_records_nothing_about_the_forward_policy():
+    host = FakeHost()
+    assert run(host, "docker", "--dry-run") == 0
+    assert host.unchanged() and host.forward["iptables"] == "ACCEPT"
 
 
 def test_docker_uninstall_refused_while_the_server_is_installed():
