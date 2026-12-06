@@ -99,6 +99,15 @@ def host_dockerfile() -> str:
             "&& rm -f /usr/sbin/policy-rc.d "  # a imagem base impede iniciar serviços
             "&& mkdir -p /etc/iptables /var/log/journal "
             "&& systemctl enable netfilter-persistent "
+            # unit de outro pacote com bit de execução, como as do agente da imagem da
+            # Oracle: o systemd-analyze verify avisa sobre ela
+            "&& printf '[Service]\\nType=oneshot\\nExecStart=/bin/true\\n' "
+            "> /usr/lib/systemd/system/vendor-agent.service "
+            "&& printf '[Timer]\\nOnCalendar=daily\\n[Install]\\nWantedBy=timers.target\\n' "
+            "> /usr/lib/systemd/system/vendor-agent.timer "
+            "&& chmod 0755 /usr/lib/systemd/system/vendor-agent.service "
+            "/usr/lib/systemd/system/vendor-agent.timer "
+            "&& systemctl enable vendor-agent.timer "
             "&& systemctl mask getty.target console-getty.service systemd-firstboot.service\n"
             "COPY rules.v4 /etc/iptables/rules.v4\n"
             "STOPSIGNAL SIGRTMIN+3\n"
@@ -259,6 +268,7 @@ def test_host_install_verifies_the_units(rehearsal):
     assert "[dry-run] criaria /srv/tsm/" in rehearsal.tool(*args, "--dry-run").stdout
     out = rehearsal.tool(*args).stdout
     assert "host pronto" in out, out
+    assert "vendor-agent.timer is marked executable" in out, out  # aviso alheio ignorado
     assert rehearsal.sh("systemctl is-enabled tsm-server").stdout.strip() == "enabled"
     assert rehearsal.active("tsm-backup.timer") == "inactive"
     stat = rehearsal.sh("stat -c '%n %u:%g %a' /srv/tsm /srv/tsm/etc "
@@ -270,7 +280,7 @@ def test_host_install_verifies_the_units(rehearsal):
     verify = rehearsal.sh("systemd-analyze verify /etc/systemd/system/tsm-server.service "
                           "/etc/systemd/system/tsm-backup.service "
                           "/etc/systemd/system/tsm-backup.timer 2>&1")
-    assert verify.stdout.strip() == "", verify.stdout
+    assert not [line for line in verify.stdout.splitlines() if "tsm-" in line], verify.stdout
 
 
 def test_image_from_the_archive(rehearsal):

@@ -101,6 +101,7 @@ class FakeHost:
     held: set = field(default_factory=set)
     images: dict = field(default_factory=dict)  # tag -> revisão
     codes: dict = field(default_factory=dict)   # prefixo do argv -> código
+    stderr: dict = field(default_factory=dict)  # prefixo do argv -> stderr com código 0
     forward: dict = field(default_factory=lambda: {"iptables": "ACCEPT",
                                                    "ip6tables": "ACCEPT"})
     downloads: int = 0
@@ -222,6 +223,9 @@ class FakeHost:
         for prefix, code in self.codes.items():
             if tuple(argv[:len(prefix)]) == prefix:
                 return T.Result(code, "", "erro simulado")
+        for prefix, err in self.stderr.items():
+            if tuple(argv[:len(prefix)]) == prefix:
+                return T.Result(0, "", err)
         tool = argv[0]
         if tool == "dpkg-query":
             names = argv[4:] if len(argv) > 4 else sorted(self.packages)
@@ -711,6 +715,31 @@ def test_install_rolls_back_when_verify_fails():
     host.codes[("systemd-analyze", "verify")] = 1
     assert run(host, *INSTALL, "--replace-units") == 1
     assert host.read(f"{T.UNIT_DIR}/tsm-backup.timer") == b"antiga"
+
+
+VENDOR_WARNING = ("Configuration file /usr/lib/systemd/system/vendor-agent.timer is marked "
+                  "executable. Please remove executable permission bits. Proceeding anyway.\n")
+
+
+def test_install_ignores_verify_warnings_about_other_units():
+    host = installed_host()
+    host.stderr[("systemd-analyze", "verify")] = VENDOR_WARNING
+    assert run(host, *INSTALL) == 0, output(host)
+    assert "avisos sobre outras units do host, ignorados" in output(host)
+    assert "vendor-agent.timer is marked executable" in output(host)
+    assert ["systemctl", "enable", T.SERVICE] in host.changes
+    assert host.read(T.CLI_PATH) is not None
+
+
+def test_install_refuses_verify_warnings_about_its_own_units():
+    host = installed_host()
+    host.stderr[("systemd-analyze", "verify")] = (
+        VENDOR_WARNING + f"{T.UNIT_DIR}/tsm-server.service:9: Unknown key name 'Foo' in "
+        "section 'Service', ignoring.\n")
+    assert run(host, *INSTALL) == 1
+    assert "systemd-analyze verify recusou" in output(host)
+    assert f"{T.UNIT_DIR}/tsm-server.service" not in host.fs and T.CLI_PATH not in host.fs
+    assert not any(c[:2] == ["systemctl", "daemon-reload"] for c in host.changes)
 
 
 def test_install_reports_a_failing_systemctl():

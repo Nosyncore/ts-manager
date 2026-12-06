@@ -1007,7 +1007,11 @@ def host_install(host, args) -> int:
     save_record(host, record)
 
     r = host.change(["systemd-analyze", "verify", *[f"{UNIT_DIR}/{u}" for u in UNITS]])
-    if r.code != 0 or r.err.strip():
+    # o verify carrega as dependências (multi-user.target) e avisa também sobre units de
+    # outros pacotes do host; só as linhas sobre as units do tsm (ou o código) recusam
+    lines = [line for line in (r.out + r.err).splitlines() if line.strip()]
+    ours = [line for line in lines if any(u in line for u in UNITS)]
+    if r.code != 0 or ours:
         for path, _, _ in plan:
             if previous[path] is None:
                 host.remove(path)
@@ -1017,6 +1021,9 @@ def host_install(host, args) -> int:
         save_record(host, record)
         raise Failed("systemd-analyze verify recusou as units (arquivos novos removidos):\n"
                      + (r.out + r.err).strip())
+    if lines:
+        host.say("systemd-analyze verify: avisos sobre outras units do host, ignorados:\n"
+                 + "\n".join(lines))
     for argv in (["systemctl", "daemon-reload"], ["systemctl", "enable", SERVICE],
                  *([["systemctl", "enable", "--now", TIMER]] if args.enable_backup else [])):
         if host.change(argv).code != 0:
