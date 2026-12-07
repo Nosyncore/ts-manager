@@ -216,10 +216,19 @@ O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
 
 - nunca rodar `netfilter-persistent save` com o Docker ativo (gravaria as regras do Docker
   no `rules.v4`, restauradas no boot antes do Docker);
-- depois de qualquer `netfilter-persistent reload`, rodar `sudo systemctl restart docker`:
-  o reload refaz a tabela `filter` a partir do `rules.v4` e apaga as cadeias do Docker
-  nela; as regras de DNAT continuam, mas o `REJECT` do `FORWARD` passa a barrar as portas
-  publicadas até o Docker recriar as cadeias.
+- evitar o `netfilter-persistent reload` com o Docker ativo. O efeito depende de
+  `IPTABLES_RESTORE_NOFLUSH` em `/etc/default/netfilter-persistent`, mostrado pelo `check`
+  em "reload sem flush":
+  - sem `yes`: o reload refaz a tabela `filter` a partir do `rules.v4` e apaga as cadeias
+    do Docker nela; as regras de DNAT continuam, mas o `REJECT` do `FORWARD` passa a barrar
+    as portas publicadas até o Docker recriar as cadeias;
+  - com `yes` (como na imagem Ubuntu da Oracle): o reload acrescenta as regras do
+    `rules.v4` às atuais; as cadeias do Docker ficam, as regras do arquivo passam a
+    aparecer em dobro e a política do `FORWARD` volta à do arquivo. O `REJECT` no fim do
+    `FORWARD` continua barrando o encaminhamento que não é do Docker, e o próximo boot
+    limpa as repetições;
+- depois de um reload, `sudo systemctl restart docker` é seguro nos dois casos e
+  necessário no primeiro.
 
 ## Reinícios
 

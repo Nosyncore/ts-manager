@@ -403,6 +403,27 @@ def test_check_reports_ids_and_leftovers():
     assert "marcadores no sshd_config: presentes" in text
 
 
+def test_check_reports_how_the_firewall_reload_restores():
+    host = FakeHost()
+    assert run(host, "check") == 0
+    assert "reload sem flush: ausente" in output(host)
+    host = FakeHost()
+    host.file(T.NETFILTER_DEFAULTS, b"FLUSH_ON_STOP=0\n# IPTABLES_RESTORE_NOFLUSH=yes\n")
+    assert run(host, "check") == 0
+    assert ("reload sem flush: IPTABLES_RESTORE_NOFLUSH=(não definido) "
+            "IP6TABLES_RESTORE_NOFLUSH=(não definido)") in output(host)
+    host = FakeHost()
+    # como na imagem da Oracle: comentado no modelo e ligado no fim do arquivo
+    host.file(T.NETFILTER_DEFAULTS, b"# IPTABLES_RESTORE_NOFLUSH=yes\n"
+                                    b"IPTABLES_RESTORE_NOFLUSH=no\n"
+                                    b"IPTABLES_RESTORE_NOFLUSH=yes\n"
+                                    b"IP6TABLES_RESTORE_NOFLUSH=\"yes\"\n")
+    assert run(host, "check") == 0
+    assert host.unchanged()
+    assert ("reload sem flush: IPTABLES_RESTORE_NOFLUSH=yes "
+            "IP6TABLES_RESTORE_NOFLUSH=yes") in output(host)
+
+
 def test_check_requires_root():
     host = FakeHost(uid=1000)
     assert run(host, "check") == 2

@@ -532,6 +532,26 @@ def ubuntu_mirror(host) -> str | None:
     return None
 
 
+NETFILTER_DEFAULTS = "/etc/default/netfilter-persistent"
+NOFLUSH_KEYS = ("IPTABLES_RESTORE_NOFLUSH", "IP6TABLES_RESTORE_NOFLUSH")
+
+
+def restore_noflush(host) -> str:
+    """Valores com que o ``netfilter-persistent`` restaura as regras: com ``yes``, o reload
+    acrescenta o ``rules.v4`` às regras atuais (as cadeias do Docker ficam, as do arquivo
+    se repetem); sem ele, refaz as tabelas do arquivo (as cadeias do Docker na ``filter``
+    somem). O plugin faz ``source`` do arquivo: vale a última atribuição."""
+    data = host.read(NETFILTER_DEFAULTS)
+    if data is None:
+        return "ausente"
+    found: dict[str, str] = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        m = re.fullmatch(r"\s*(IP6?TABLES_RESTORE_NOFLUSH)=([\"']?)(\w*)\2\s*", line)
+        if m:
+            found[m.group(1)] = m.group(3)
+    return " ".join(f"{key}={found.get(key) or '(não definido)'}" for key in NOFLUSH_KEYS)
+
+
 def check(host) -> int:
     rep = Report(host)
     rel = os_release(host)
@@ -606,6 +626,7 @@ def check(host) -> int:
     rep.cmd("netfilter-persistent", ["systemctl", "is-enabled", "netfilter-persistent"])
     rep.item("plugins", " ".join(host.listdir("/usr/share/netfilter-persistent/plugins.d")
                                  or []) or "ausente")
+    rep.item("reload sem flush", restore_noflush(host))
     rep.file("rules.v4", "/etc/iptables/rules.v4")
     rep.file("rules.v6", "/etc/iptables/rules.v6")
     rep.item("ip_forward", (host.read(IP_FORWARD) or b"?").decode().strip())
