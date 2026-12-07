@@ -194,8 +194,9 @@ sudo systemctl start tsm-backup.service
 systemctl list-timers tsm-backup.timer
 ```
 
-O timer roda o backup todo dia às 04:00 (com até 30 min de atraso aleatório), mantém os 7
-mais recentes em `/srv/tsm/backups` e repete um backup perdido com a VM desligada.
+O timer roda o backup todo dia às 04:00 no fuso da VM (`timedatectl`; UTC na imagem
+Ubuntu da Oracle, 01:00 em Brasília), com até 30 min de atraso aleatório, mantém os 7 mais
+recentes em `/srv/tsm/backups` e repete um backup perdido com a VM desligada.
 
 **Cópia para o PC** (o arquivo leva a chave de host SSH, a chave TLS do servidor e o
 banco, sem cifra; guardar no perfil do operador):
@@ -206,8 +207,23 @@ ssh -o UpdateHostKeys=no ts-dev 'sudo cat /srv/tsm/backups/<arquivo>.tar.sha256'
 sha256sum -c <arquivo>.tar.sha256
 ```
 
-Conferência do arquivo sem restaurar: `tsm-manager restore <arquivo> --config <config>
---check` num contêiner da mesma imagem.
+**Conferência no PC, sem restaurar:** num contêiner de uma vez da mesma versão da imagem
+(construída no PC pelos mesmos passos do `tsm-host image`, a partir do mesmo commit, ou a
+do servidor), sem rede e só com os dois arquivos montados como leitura:
+
+```bash
+docker run --rm --network none \
+  -v "$PWD/<arquivo>.tar:/backup/<arquivo>.tar:ro" \
+  -v "$PWD/<arquivo>.tar.sha256:/backup/<arquivo>.tar.sha256:ro" \
+  --entrypoint /opt/tsm-venv/bin/tsm-manager <imagem> \
+  restore /backup/<arquivo>.tar --config /srv/ts/etc/manager.json --check
+```
+
+O `--config` é o caminho que a config tinha no servidor (`/srv/ts/etc/manager.json` no
+contêiner); o `restore` recusa outro. A saída mostra o `server_id`, o esquema e o número de
+entradas do arquivo, e nada é gravado. No Git Bash do Windows, rodar com
+`MSYS_NO_PATHCONV=1` antes do `docker`: sem isso, o Git Bash troca os caminhos do contêiner
+(`/opt/…`, `/backup/…`) por caminhos do Windows e o `docker run` falha.
 
 ## Firewall do host
 
