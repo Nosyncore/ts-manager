@@ -424,6 +424,37 @@ def test_check_reports_how_the_firewall_reload_restores():
             "IP6TABLES_RESTORE_NOFLUSH=yes") in output(host)
 
 
+def test_check_reports_a_pending_reboot_and_the_next_kernel():
+    host = FakeHost()
+    assert run(host, "check") == 0
+    assert "kernel do próximo boot: nenhum vmlinuz-* em /boot" in output(host)
+    assert "reinício pendente: não" in output(host)
+    host = FakeHost()
+    host.fs["/boot"] = Node("dir", mode=0o755)
+    host.fs["/run"] = Node("dir", mode=0o755)
+    host.file(T.KERNEL_RELEASE, b"7.0.0-1013-oracle\n")
+    for release in ("7.0.0-1013-oracle", "7.0.0-1017-oracle", "7.0.0-999-oracle"):
+        host.file(f"/boot/vmlinuz-{release}", b"")
+    host.file("/boot/vmlinuz.old", b"")
+    host.file(T.REBOOT_REQUIRED, b"*** System restart required ***\n")
+    host.file(T.REBOOT_REQUIRED + ".pkgs", b"linux-image-7.0.0-1017-oracle\nlibc6\nlibc6\n")
+    assert run(host, "check") == 0
+    assert host.unchanged()
+    text = output(host)
+    assert ("kernel do próximo boot: 7.0.0-1017-oracle (em execução: 7.0.0-1013-oracle; "
+            "vale a partir do próximo boot)") in text
+    assert "reinício pendente: sim (libc6 linux-image-7.0.0-1017-oracle)" in text
+    host = FakeHost()
+    host.fs["/boot"] = Node("dir", mode=0o755)
+    host.fs["/run"] = Node("dir", mode=0o755)
+    host.file(T.KERNEL_RELEASE, b"7.0.0-1017-oracle\n")
+    host.file("/boot/vmlinuz-7.0.0-1017-oracle", b"")
+    host.file(T.REBOOT_REQUIRED, b"")
+    assert run(host, "check") == 0
+    assert "kernel do próximo boot: 7.0.0-1017-oracle (o em execução)" in output(host)
+    assert "reinício pendente: sim\n" in output(host) + "\n"
+
+
 def test_check_requires_root():
     host = FakeHost(uid=1000)
     assert run(host, "check") == 2

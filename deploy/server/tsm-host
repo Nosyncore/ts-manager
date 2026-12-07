@@ -552,6 +552,38 @@ def restore_noflush(host) -> str:
     return " ".join(f"{key}={found.get(key) or '(não definido)'}" for key in NOFLUSH_KEYS)
 
 
+REBOOT_REQUIRED = "/run/reboot-required"
+KERNEL_RELEASE = "/proc/sys/kernel/osrelease"
+
+
+def _release_key(release: str) -> list:
+    """Ordem natural de versões de kernel (``7.0.0-1013`` antes de ``7.0.0-1017``)."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", release)]
+
+
+def pending_reboot(host) -> str:
+    """O Ubuntu cria ``/run/reboot-required`` (e o ``.pkgs`` com os pacotes) quando uma
+    atualização, automática ou não, só vale depois de um reinício; o boot apaga os dois."""
+    if host.read(REBOOT_REQUIRED) is None:
+        return "não"
+    pkgs = sorted(set((host.read(REBOOT_REQUIRED + ".pkgs") or b"")
+                      .decode("utf-8", "replace").split()))
+    return "sim" + (f" ({' '.join(pkgs)})" if pkgs else "")
+
+
+def next_boot_kernel(host) -> str:
+    """Kernel mais novo em ``/boot`` (o que o próximo boot usa) × o em execução."""
+    running = (host.read(KERNEL_RELEASE) or b"").decode("utf-8", "replace").strip()
+    found = [name[len("vmlinuz-"):] for name in host.listdir("/boot") or []
+             if name.startswith("vmlinuz-")]
+    if not found:
+        return "nenhum vmlinuz-* em /boot"
+    newest = max(found, key=_release_key)
+    if newest == running:
+        return f"{newest} (o em execução)"
+    return f"{newest} (em execução: {running or '?'}; vale a partir do próximo boot)"
+
+
 def check(host) -> int:
     rep = Report(host)
     rel = os_release(host)
@@ -559,6 +591,8 @@ def check(host) -> int:
     rep.item("os", rel.get("PRETTY_NAME", "?"))
     rep.item("codinome", rel.get("VERSION_CODENAME", "?"))
     rep.cmd("kernel", ["uname", "-srm"])
+    rep.item("kernel do próximo boot", next_boot_kernel(host))
+    rep.item("reinício pendente", pending_reboot(host))
     rep.item("python3", sys.version.split()[0])
     rep.item("systemd", (host.run(["systemctl", "--version"]).out.splitlines() or ["?"])[0])
     r = host.run(["ssh", "-V"])

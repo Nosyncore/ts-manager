@@ -236,6 +236,13 @@ O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
   `docker run` da unit, e o systemd recria o contêiner.
 - O Docker só é atualizado por este procedimento (pacotes retidos com `apt-mark hold` e
   fora das atualizações automáticas do Ubuntu).
+- As atualizações automáticas do Ubuntu instalam kernel e bibliotecas, mas não reiniciam a
+  VM. O `check` mostra, na seção do sistema, o "kernel do próximo boot" e se há "reinício
+  pendente" (com os pacotes que pedem o reinício).
+- No reboot (`sudo systemctl reboot`), o `tsm-server` volta sozinho, depois do Docker (a
+  unit depende dele); o `check` seguinte mostra as cadeias do Docker no firewall. O
+  serviço fica fora do ar por cerca de 20 a 30 s; nos PCs, o Mutagen retoma as sessões
+  sozinho com o daemon de pé, ou com `tsm up` depois de o PC também ter sido desligado.
 
 ## Troca do IPv4
 
