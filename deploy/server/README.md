@@ -116,13 +116,15 @@ O contêiner não sobe sem o certificado (a unit desiste depois de cinco tentati
 
 ```bash
 sudo tsm-server-cli tls init --ip <IPv4 público> --ip 127.0.0.1
-sudo tsm-server-cli tls status
 sudo systemctl reset-failed tsm-server
 sudo systemctl start tsm-server
 curl --cacert /srv/tsm/tls/ca.crt https://127.0.0.1/health
+sudo tsm-server-cli tls status
 ```
 
-O `127.0.0.1` no certificado permite usar o Manager pelo túnel de administração (seção 8).
+O `tls init` mostra o fingerprint da CA, os endereços e a validade do certificado; o
+`tls status` roda no contêiner em execução, por isso vem depois da subida. O `127.0.0.1`
+no certificado permite usar o Manager pelo túnel de administração (seção 8).
 
 ### Distribuição da CA
 
@@ -160,6 +162,10 @@ O `tsm-server-cli` roda os comandos do Manager no contêiner como `tsm-manager` 
 `tls status`/`renew` como root; `tls init` e `restore` num contêiner de uma vez, com o
 serviço parado) e acrescenta o `--config`. No `init-project`, o `--from` é um diretório
 do host, copiado para um temporário no contêiner.
+
+O `tsm-server-cli` repassa a entrada padrão ao contêiner (`docker -i`). Num script enviado
+por `ssh … bash -s`, ele consumiria o restante do script: nesse caso, cada chamada leva
+`</dev/null` (`sudo tsm-server-cli verify </dev/null`).
 
 ## 8. Túnel de administração
 
