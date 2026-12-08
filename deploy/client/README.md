@@ -81,6 +81,40 @@ atualiza o endereço SSH de cada vínculo. Sem resposta, com o certificado recus
 servidor, nada muda (códigos 5 e 3). As sessões do Mutagen continuam as mesmas, e o `tsm up` as
 retoma.
 
+## Depois de uma restauração do Manager
+
+Quando o servidor volta de um backup (na mesma máquina ou em outra, com o mesmo `server_id`),
+em cada PC:
+
+```powershell
+tsm up
+tsm status
+```
+
+- A sessão guardada no PC pode não existir no backup: o primeiro comando faz um login novo
+  sozinho. O código 6 ("identidade recusada") só aparece com o dispositivo revogado ou o
+  usuário bloqueado.
+- O backup não leva os workspaces: o `tsm status` mostra o upload parado em
+  `halted-on-root-emptied` ("workspace no servidor vazio"). O próximo `tsm publish` recomeça o
+  upload a partir da pasta local; sem nada para publicar, `tsm resume --confirm-halted` faz o
+  mesmo.
+- Com um backup anterior à última publicação, o Manager fica atrás da base do PC: o
+  `tsm publish` recusa com `stale_base` e o `tsm pull` explica. Então:
+
+  ```powershell
+  tsm pull --accept-older
+  tsm publish --all -m "<mensagem>"
+  ```
+
+  O `--accept-older` leva a base para a revisão do Manager sem mexer na pasta local; as
+  mudanças que só o PC tem voltam com o `tsm publish`. O `tsm pull` precisa das sessões do
+  Mutagen, criadas pelo `tsm up`.
+
+Quando os PCs foram usados com outra cópia do Manager no mesmo endereço (uma restauração de
+teste) e voltam ao servidor original: `tsm teardown` ainda com a cópia no ar, antes de o
+original voltar ao endereço, para as sessões do Mutagen não levarem a ele o estado da cópia;
+depois `tsm up`, `tsm pull --accept-older` e `tsm publish`.
+
 ## Remover
 
 ```powershell
