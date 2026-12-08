@@ -205,14 +205,13 @@ def test_revocation_exits_with_identity_code(env):
     devices = admin.json("admin", "devices", "list")
     assert {d["id"]: d["status"] for d in devices}[did] == "revoked"
 
-    code, _, err = dev.tsm("whoami")  # token em cache → 401 → sem novo login
-    assert code == EXIT_IDENTITY and "identidade recusada" in err
     n = len(dev.transport.paths)
-    code, _, _ = dev.tsm("bind", "--project", "demo", "--local", str(env.tmp / "w"))
-    assert code == EXIT_IDENTITY  # tenta o login uma vez, recusado, e grava o marcador
+    code, _, err = dev.tsm("whoami")  # token em cache → 401 → um login, recusado
+    assert code == EXIT_IDENTITY and "identidade recusada" in err
     assert (dev.home / "state" / "refused").is_file()
+    sent = dev.transport.paths[n:]
+    assert [p for p in sent if p.endswith("/auth/verify")] == [sent[-1]], sent
     m = len(dev.transport.paths)
-    assert m > n
     code, _, _ = dev.tsm("bind", "--project", "demo", "--local", str(env.tmp / "w"))
     assert code == EXIT_IDENTITY and len(dev.transport.paths) == m  # nada enviado
 

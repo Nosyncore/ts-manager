@@ -5,11 +5,15 @@
   pelo 401 ``session_expired`` (o relógio do Client não é usado).
 - No máximo **uma** repetição por requisição, com o mesmo corpo:
   - 401 ``session_expired`` → novo login e repetição;
+  - 401 ``unauthorized`` com o token vindo do cache → apaga o token, novo login e repetição:
+    o Manager pode não conhecer mais a sessão (apagada na subida depois de expirar, ou
+    emitida por outra cópia do servidor antes de uma restauração);
   - 403 ``pending_approval`` com sessão ``pending`` vinda do cache → novo login (a sessão
     nunca ganha privilégio no Manager) e repetição.
-- 401 ``unauthorized`` → apaga o token e falha com ``IdentityRefused``, sem novo login: em
-  loopback todos os Clients dividem o rate limit do Manager, e um login a cada comando de um
-  dispositivo revogado gastaria as fichas de falha de todos.
+- 401 ``unauthorized`` com a sessão emitida neste processo → apaga o token e falha com
+  ``IdentityRefused``, sem outro login. Um dispositivo revogado tenta um único login, que é
+  recusado e grava o marcador: em loopback todos os Clients dividem o rate limit do Manager,
+  e um login a cada comando gastaria as fichas de falha de todos.
 - Login recusado → ``IdentityRefused`` e o marcador ``state/refused``. Com o marcador, os
   comandos falham sem tentar o login; só ``whoami`` e ``enroll`` tentam de novo.
 """
@@ -195,7 +199,8 @@ class SessionAuth:
         return f"Bearer {s['token']}"
 
     def retry(self, client: ManagerClient, resp: Response) -> bool:
-        if resp.http_status == 401 and resp.status == P.SESSION_EXPIRED:
+        if resp.http_status == 401 and (resp.status == P.SESSION_EXPIRED or (
+                resp.status == P.UNAUTHORIZED and self._from_cache)):
             self.drop()
             self.login(client)
             return True

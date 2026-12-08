@@ -7,6 +7,8 @@ dispositivo, como o entrypoint faz na subida do contêiner.
 - Backup mais recente: mesmo ``server_id`` e a mesma sessão em cache. O Mutagen para o upload
   em ``halted-on-root-emptied`` (o workspace ficou vazio); o ``tsm publish`` reinicia a sessão
   a partir da pasta local e publica, com um aviso.
+- Sessão em cache emitida depois do backup: o Manager restaurado não a conhece, e o primeiro
+  comando faz um login novo e segue.
 - Backup anterior à última publicação: as revisões seguintes se perdem no servidor. A
   publicação recebe ``stale_base``, o ``pull`` explica e pede ``--accept-older``, que leva a
   base para a revisão do Manager sem mexer na pasta local; a mudança volta com ``publish``.
@@ -25,6 +27,7 @@ from tests.identity.conftest import Pc
 from tests.manager.conftest import DEMO
 from tests.manager.server import Server
 from tsm_client.cli import EXIT_REFUSED
+from tsm_client.home import Home
 
 pytestmark = pytest.mark.integration
 SPELLS = "data/scripts/spells.lua"
@@ -103,6 +106,19 @@ def test_latest_backup_restored_keeps_the_client(world):
     assert "halted" not in status
     assert srv.cli("verify").returncode == 0
     assert len(srv.audit("publish")) == 2  # r2 (do backup) e r3
+
+
+def test_session_unknown_after_restore_logs_in_again(world):
+    srv, pc = world
+    home = Home(pc.home)
+    archive = take_backup(srv)
+    pc.tsm("logout")
+    assert pc.json("whoami")["device"]["status"] == "active"  # sessão que o backup não tem
+    token = json.loads(home.session_file.read_text("utf-8"))["token"]
+    restore_elsewhere(srv, pc, archive)
+    assert pc.json("history")  # primeiro comando depois da restauração: código 0
+    assert json.loads(home.session_file.read_text("utf-8"))["token"] != token
+    assert not home.refused_file.exists()
 
 
 def test_backup_older_than_the_last_publication(world):

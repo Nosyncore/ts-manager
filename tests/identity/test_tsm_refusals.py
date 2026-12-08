@@ -13,7 +13,7 @@ import json
 import re
 
 import pytest
-from tsm_client.cli import EXIT_IDENTITY, EXIT_OK, EXIT_REFUSED, EXIT_UNAVAILABLE
+from tsm_client.cli import EXIT_OK, EXIT_REFUSED, EXIT_UNAVAILABLE
 from tsm_client.home import Home
 from tsm_client.identity import load_device_key
 
@@ -203,9 +203,9 @@ def test_rate_limit_by_tsm(srv, pcs):
 def test_other_manager_on_the_same_url(tmp_path):
     """O ``tsm`` confere o ``server_id`` antes de assinar.
 
-    Com sessão em cache (caracterização): o token vai ao outro Manager antes de qualquer
-    conferência, o 401 apaga o token local e o ``tsm`` sai com 6; o token continua válido no
-    Manager do cadastro até expirar.
+    Com sessão em cache: o token vai ao outro Manager antes de qualquer conferência; o 401
+    apaga o token local, e o login novo recusa o desafio pelo ``server_id`` antes de assinar.
+    O token continua válido no Manager do cadastro até expirar.
     """
     a = Server(tmp_path / "a", projects=("demo",))
     b = Server(tmp_path / "b", projects=("demo",), port=a.port)
@@ -242,9 +242,10 @@ def test_other_manager_on_the_same_url(tmp_path):
         a.stop()
         b.start()
         code, _, err = pc.tsm("whoami", expect=None)
-        assert code == EXIT_IDENTITY, err
-        assert not home.session_file.exists()
+        assert code == EXIT_REFUSED and "outro server_id" in err, err
+        assert not home.session_file.exists() and not home.refused_file.exists()
         assert b.rows("SELECT id FROM auth_challenges WHERE used_at IS NOT NULL") == []
+        assert b.audit("login") == []
 
         b.stop()
         a.start()

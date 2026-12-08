@@ -195,13 +195,54 @@ def test_session_expired_twice_is_not_repeated_again(home, keygen):
     assert [r["path"] for r in t.requests].count("/me") == 2
 
 
-def test_unauthorized_drops_token_without_new_login(home, keygen):
-    t = ScriptedTransport().login_ok().on("GET", "/me", 401, {"status": "unauthorized"})
+def test_unknown_cached_session_logs_in_again_once(home, keygen):
+    """Sessão do cache que o Manager não conhece mais (apagada na subida ou emitida por outra
+    cópia do servidor): um login novo e a mesma requisição repetida."""
+    t = (ScriptedTransport().login_ok(token=TOKEN2)
+         .on("GET", "/me", 401, {"status": "unauthorized"})
+         .on("GET", "/me", 200, {"ok": True}))
+    client, _, store = make(home, keygen, t)
+    cache(store)
+    assert client.me().ok
+    assert t.paths() == ["GET /me", "POST /auth/challenge", "POST /auth/verify", "GET /me"]
+    assert [r["headers"]["Authorization"] for r in t.requests if r["path"] == "/me"] == [
+        f"Bearer {TOKEN}", f"Bearer {TOKEN2}"]
+    assert store.load()["token"] == TOKEN2 and store.refused() is None
+
+
+def test_unknown_cached_session_with_refused_login_marks(home, keygen):
+    t = (ScriptedTransport().on("GET", "/me", 401, {"status": "unauthorized"})
+         .on("POST", "/auth/challenge", 200, challenge_body())
+         .on("POST", "/auth/verify", 401, {"status": "unauthorized"}))
     client, _, store = make(home, keygen, t)
     cache(store)
     with pytest.raises(IdentityRefused):
         client.me()
-    assert t.paths() == ["GET /me"]
+    assert t.paths() == ["GET /me", "POST /auth/challenge", "POST /auth/verify"]
+    assert store.load() is None and store.refused()
+    n = len(t.requests)
+    with pytest.raises(IdentityRefused):
+        client.me()
+    assert len(t.requests) == n  # o marcador impede outra tentativa de login
+
+
+def test_unauthorized_with_fresh_session_has_no_new_login(home, keygen):
+    t = ScriptedTransport().login_ok().on("GET", "/me", 401, {"status": "unauthorized"})
+    client, _, store = make(home, keygen, t)
+    with pytest.raises(IdentityRefused):
+        client.me()
+    assert t.paths() == ["POST /auth/challenge", "POST /auth/verify", "GET /me"]
+    assert store.load() is None and store.refused() is None
+
+
+def test_unauthorized_again_after_new_login_is_not_repeated(home, keygen):
+    t = (ScriptedTransport().login_ok(token=TOKEN2)
+         .on("GET", "/me", 401, {"status": "unauthorized"}))
+    client, _, store = make(home, keygen, t)
+    cache(store)
+    with pytest.raises(IdentityRefused):
+        client.me()
+    assert t.paths() == ["GET /me", "POST /auth/challenge", "POST /auth/verify", "GET /me"]
     assert store.load() is None and store.refused() is None
 
 
@@ -256,7 +297,9 @@ def test_refusal_mapping():
 
 
 def test_token_never_in_error_messages(home, keygen):
-    t = ScriptedTransport().on("GET", "/me", 401, {"status": "unauthorized"})
+    t = (ScriptedTransport().on("GET", "/me", 401, {"status": "unauthorized"})
+         .on("POST", "/auth/challenge", 200, challenge_body())
+         .on("POST", "/auth/verify", 401, {"status": "unauthorized"}))
     client, _, store = make(home, keygen, t)
     cache(store)
     with pytest.raises(IdentityRefused) as info:
