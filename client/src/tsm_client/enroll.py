@@ -1,4 +1,5 @@
-"""Comandos de identidade do dispositivo: ``enroll``, ``whoami``, ``bind`` e ``logout``.
+"""Comandos de identidade do dispositivo: ``enroll``, ``whoami``, ``bind``, ``logout`` e
+``manager set-url``.
 
 - ``enroll``: prepara o ``<home>``, gera a chave (se faltar), registra com o convite e a
   prova de posse, fixa o ``server_id`` e grava a config ``version: 3``. Repetir é seguro: se
@@ -8,6 +9,11 @@
 - ``bind``: ``/connection/config`` validada → conexão gravada → vínculo na config → config
   SSH e ``known_hosts`` reescritos. O ``init`` do vínculo é feito pela CLI em seguida.
 - ``logout``: revoga a sessão atual no Manager e apaga o token local.
+- ``manager set-url``: troca a URL do Manager (endereço novo do mesmo servidor). Pela URL
+  nova, faz o login (o desafio tem de trazer o ``server_id`` do cadastro, conferido antes
+  de assinar; com ``https``, o TLS usa a CA gravada) e busca a ``/connection/config`` de
+  cada vínculo. Só depois de tudo conferido grava as conexões, a URL e a config SSH; as
+  sessões do Mutagen usam o alias do vínculo e continuam as mesmas.
 """
 
 from __future__ import annotations
@@ -18,9 +24,10 @@ import socket
 import time
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from tsm_client.adapters.acl import Acl, default_acl
 from tsm_client.adapters.manager import (
@@ -119,6 +126,31 @@ class BindResult:
     connection: Connection
     created: bool
     host_keys_changed: bool
+
+
+@dataclass
+class SetUrlResult:
+    old_url: str
+    url: str
+    server_id: str
+    connections: list[Connection]
+    host_keys_changed: list[str]
+
+    @property
+    def changed(self) -> bool:
+        return self.old_url != self.url
+
+
+def _host_keys_changed(path: Path, conn: Connection) -> bool:
+    """A conexão gravada tinha outras chaves de host (sem arquivo ou ilegível: não)."""
+    if not path.is_file():
+        return False
+    try:
+        old = json.loads(path.read_text("utf-8"))
+        old_keys = ((old.get("ssh") or {}).get("host_keys")) or []
+    except (OSError, ValueError, AttributeError):
+        old_keys = []
+    return bool(old_keys) and sorted(old_keys) != sorted(conn.host_keys)
 
 
 class Identity:
@@ -312,14 +344,7 @@ class Identity:
         self._validate(hb, conn)
 
         path = self.home.connection_file(hb.id)
-        changed = False
-        if path.is_file():
-            try:
-                old = json.loads(path.read_text("utf-8"))
-                old_keys = ((old.get("ssh") or {}).get("host_keys")) or []
-            except (OSError, ValueError, AttributeError):
-                old_keys = []
-            changed = bool(old_keys) and sorted(old_keys) != sorted(conn.host_keys)
+        changed = _host_keys_changed(path, conn)
         atomic_write_json(path, conn.raw)
         # o Mutagen exige que o pai da raiz de destino exista (ex.: <home>/cache/)
         Path(hb.cache).parent.mkdir(parents=True, exist_ok=True)
@@ -338,6 +363,40 @@ class Identity:
         except SessionRuleError as exc:
             raise ConfigError(str(exc)) from exc
         check_own_dirs(settings, self.home.state, [binding])
+
+    # ------------------------------------------------------------ manager set-url
+
+    def set_url(self, manager_url: str) -> SetUrlResult:
+        hc = read_home_config(self.home)
+        url = check_url(manager_url)
+        if hc.ca_file and urlsplit(url).scheme != "https":
+            raise ConfigError("este cadastro tem a CA do Manager: a URL nova precisa ser "
+                              "https://")
+        new = replace(hc, manager_url=url)
+        client, auth = self.session(new)
+        auth.login(client)  # pela URL nova: confere o server_id antes de assinar
+        checked: list[tuple[HomeBinding, Connection]] = []
+        for hb in hc.bindings:
+            r = client.connection_config(hb.project_id)
+            if not r.ok:
+                raise refusal(r, f"configuração de conexão do projeto {hb.project_id}")
+            conn = parse_connection(r.body, server_id=hc.server_id, device_id=hc.device_id,
+                                    project_id=hb.project_id)
+            if conn.binding_id != hb.id:
+                raise RefusedError(f"o Manager devolveu outro vínculo ({conn.binding_id}) "
+                                   f"para o projeto {hb.project_id} (local: {hb.id})")
+            self._validate(hb, conn)
+            checked.append((hb, conn))
+        changed_keys = []
+        for hb, conn in checked:
+            path = self.home.connection_file(hb.id)
+            if _host_keys_changed(path, conn):
+                changed_keys.append(hb.id)
+            atomic_write_json(path, conn.raw)
+        write_home_config(self.home, new)
+        write_ssh_files(self.home, home_connections(self.home, new))
+        return SetUrlResult(hc.manager_url, url, hc.server_id, [c for _, c in checked],
+                            changed_keys)
 
     # ------------------------------------------------------------ logout
 

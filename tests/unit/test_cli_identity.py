@@ -308,3 +308,30 @@ def test_manager_client_uses_the_session(cli, tmp_path):
     assert isinstance(client.auth, SessionAuth) and client.url == URL
     collab = default_collab(cfg, object(), toolkit=cli.toolkit())
     assert collab.manager.auth is not None
+
+
+def test_manager_set_url_text_json_and_codes(cli):
+    binding = conn_data()["binding_id"]
+    cli.logged()
+    cli.t.on("GET", "/connection/config", 200, conn_data(host="127.0.0.1", port=2222))
+    assert cli("bind", "--project", "demo", "--local", str(cli.tmp / "w"))[0] == EXIT_OK
+    cli.t.routes.clear()
+    cli.t.login_ok().on("GET", "/connection/config", 200,
+                        conn_data(host="198.51.100.7", port=2222))
+    code, out, err = cli("manager", "set-url", "http://localhost:8740")
+    assert code == EXIT_OK, err
+    assert f"URL do Manager: {URL} → http://localhost:8740" in out
+    assert f"servidor conferido: {SERVER_ID}" in out
+    assert f"conexão atualizada: {binding} (demo) em 198.51.100.7:2222" in out
+    assert "'tsm up' retoma as sessões" in out
+    code, out, _ = cli("manager", "set-url", "http://localhost:8740", "--json")
+    info = json.loads(out)
+    assert code == EXIT_OK and info["changed"] is False and info["url"] == "http://localhost:8740"
+    assert info["bindings"] == [{"binding": binding, "project_id": "demo", "transport": "ssh",
+                                 "host": "198.51.100.7", "port": 2222,
+                                 "host_keys_changed": False}]
+    cli.t.routes.clear()
+    cli.t.on("POST", "/auth/challenge", 200, challenge_body(server_id="outro-servidor"))
+    code, _, err = cli("manager", "set-url", "http://127.0.0.1:8740")
+    assert code == EXIT_REFUSED and "outro server_id" in err
+    assert cli("manager", "set-url", "http://10.0.0.5")[0] == EXIT_CONFIG

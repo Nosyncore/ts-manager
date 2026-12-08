@@ -3,7 +3,8 @@
 Cadastro com ``--ca-file`` (cópia no ``<home>`` e fingerprint na saída), aprovação, vínculo,
 publicação e ``doctor`` por ``https://127.0.0.1``. Recusas com código 3 e nada enviado: outro
 Manager com outra CA na mesma URL com a sessão em cache (o token não sai do PC), certificado
-vencido, certificado para outro IP e ``https://`` numa porta sem TLS.
+vencido, certificado para outro IP e ``https://`` numa porta sem TLS. Troca da URL do Manager
+(``tsm manager set-url``) para outro nome do mesmo certificado, com o vínculo mantido.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import pytest
 from tests.identity.conftest import Pc
 from tests.manager.conftest import DEMO
 from tests.manager.server import Server
-from tsm_client.cli import EXIT_REFUSED, run
+from tsm_client.cli import EXIT_REFUSED, EXIT_UNAVAILABLE, run
 from tsm_client.enroll import Toolkit
 from tsm_client.home import Home
 from tsm_manager.config import default_openssl
@@ -190,3 +191,44 @@ def test_doctor_without_tls_has_no_tls_line(tmp_path):
         assert "tls:" not in report and "ok  health: ok" in report
     finally:
         plain.stop()
+
+
+def test_manager_url_change_keeps_the_device_and_the_binding(tmp_path):
+    srv = Server(tmp_path / "a", tls=True)
+    srv.cli("migrate")
+    srv.cli("init-project", "--project", "demo", "--from", str(DEMO))
+    srv.cli("tls", "init", "--ip", "127.0.0.1", "--dns", "localhost")
+    srv.start()
+    pc = TlsPc(tmp_path / "pc", 4, srv)
+    try:
+        boot = json.loads(srv.cli("bootstrap-admin", "--project", "demo", "--json").stdout)
+        res = pc.json("enroll", "--manager", srv.url, "--invite", boot["code"], "--name",
+                      "Admin", "--ca-file", str(srv.ca_file))
+        srv.cli("requests", "approve", res["device_id"], "--fingerprint", res["fingerprint"])
+        bound = pc.json("bind", "--project", "demo", "--local", str(pc.work))
+        home = Home(pc.home)
+        config = home.config_path.read_bytes()
+
+        code, _, err = pc.tsm("manager", "set-url", f"https://127.0.0.2:{srv.port}",
+                              expect=None)
+        assert code == EXIT_UNAVAILABLE, err
+        assert home.config_path.read_bytes() == config
+
+        new = f"https://localhost:{srv.port}"
+        info = pc.json("manager", "set-url", new)
+        assert info["changed"] and info["old_url"] == srv.url and info["url"] == new
+        assert info["server_id"] == res["server_id"]
+        assert [b["binding"] for b in info["bindings"]] == [bound["binding"]]
+        saved = json.loads(home.config_path.read_text("utf-8"))
+        assert saved["manager"]["url"] == new and saved["manager"]["ca_file"] == \
+            str(home.ca_file)
+        assert [b["id"] for b in saved["bindings"]] == [bound["binding"]]
+
+        (pc.work / SPELLS).write_bytes((pc.work / SPELLS).read_bytes() + b"\n-- URL nova\n")
+        assert "publicado: r2" in pc.tsm("publish", "--all", "-m", "pela URL nova")[1]
+        assert pc.json("whoami")["manager"] == new
+        code, report, _ = pc.tsm("doctor", expect=None)
+        assert f"ok  manager: {new}\n" in report and "ok  health: ok" in report
+    finally:
+        pc.tsm("teardown", "--stop-daemon", expect=None)
+        srv.stop()

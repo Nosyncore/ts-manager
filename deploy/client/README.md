@@ -66,6 +66,21 @@ voltam com `tsm up`); com outro programa rodando a partir da pasta, a instalaç�
 alterar nada. A venv é reaproveitada se estiver saudável e o Mutagen só é baixado de novo se os
 hashes não conferirem.
 
+## Troca do endereço do Manager
+
+Quando o mesmo servidor passa a responder em outro endereço (troca do IPv4, fim do túnel):
+
+```powershell
+tsm manager set-url https://<endereço novo>
+tsm up
+```
+
+O `set-url` só grava a URL nova depois de conferir por ela o TLS (com a CA do cadastro) e o
+servidor (login com a chave do dispositivo, que exige o mesmo `server_id`); em seguida
+atualiza o endereço SSH de cada vínculo. Sem resposta, com o certificado recusado ou com outro
+servidor, nada muda (códigos 5 e 3). As sessões do Mutagen continuam as mesmas, e o `tsm up` as
+retoma.
+
 ## Remover
 
 ```powershell

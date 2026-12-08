@@ -112,7 +112,7 @@ class ScriptedTransport:
         query = ""
         if "?" in path:
             path, query = path.split("?", 1)
-        self.requests.append({"method": method, "path": path, "query": query,
+        self.requests.append({"method": method, "url": url, "path": path, "query": query,
                               "headers": dict(headers),
                               "body": json.loads(data) if data else None})
         queue = self.routes.get((method, path))

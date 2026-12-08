@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,11 +20,12 @@ from tests.unit.client_fakes import (
     fingerprint,
 )
 from tests.unit.test_client_sshconfig import data as conn_data
-from tsm_client.adapters.manager import ManagerProtocolError, ManagerUnavailable
+from tsm_client.adapters.manager import ManagerProtocolError, ManagerUnavailable, ManagerUrlError
 from tsm_client.config import ConfigError, HomeConfig, read_home_config, write_home_config
 from tsm_client.enroll import Identity, Toolkit, device_name_default
 from tsm_client.errors import RefusedError
 from tsm_client.home import Home
+from tsm_client.identity import ServerMismatch
 from tsm_client.login import IdentityPending, IdentityRefused, ManagerRefused
 from tsm_client.sshconfig import ConnectionConfigError
 
@@ -312,3 +314,129 @@ def test_home_config_roundtrip_and_errors(tmp_path):
 def test_device_name_default():
     assert device_name_default("") == "dispositivo"
     assert device_name_default("x" * 100) == "x" * 64
+
+
+# ---------------------------------------------------------------- manager set-url
+
+NEW_URL = "http://localhost:8740"
+PUBLIC = "198.51.100.7"
+DEMO_BINDING = conn_data()["binding_id"]
+OTHER_BINDING = "b-fedcba9876543210fedc"
+
+
+def other(**kw) -> dict:
+    """``/connection/config`` do segundo projeto (``outro``), mesma conta do dispositivo."""
+    user = "tsm-d-0123456789ab"
+    return conn_data(OTHER_BINDING, project_id="outro",
+                     workspace=f"/srv/ts/projects/outro/workspaces/{user}/tree",
+                     shared="/srv/ts/projects/outro/shared", **kw)
+
+
+def bound(tmp_path: Path, t: ScriptedTransport) -> Identity:
+    """Cadastro com dois vínculos SSH pelo endereço do túnel (127.0.0.1:2222)."""
+    ident = enrolled(tmp_path, t)
+    t.login_ok().on("GET", "/connection/config", 200, conn_data(host="127.0.0.1", port=2222))
+    ident.bind("demo", str(tmp_path / "w1"))
+    t.routes[("GET", "/connection/config")].clear()
+    t.on("GET", "/connection/config", 200, other(host="127.0.0.1", port=2222))
+    ident.bind("outro", str(tmp_path / "w2"))
+    t.routes.clear()
+    t.requests.clear()
+    return ident
+
+
+def snapshot(ident: Identity) -> dict:
+    home = ident.home
+    return {p: p.read_bytes() for p in (home.config_path, home.ssh_config, home.known_hosts,
+                                        home.connection_file(DEMO_BINDING), home.connection_file(OTHER_BINDING))}
+
+
+def test_set_url_checks_the_server_then_updates_every_binding(tmp_path):
+    t = ScriptedTransport()
+    ident = bound(tmp_path, t)
+    t.login_ok()
+    t.on("GET", "/connection/config", 200, conn_data(host=PUBLIC, port=2222))
+    t.on("GET", "/connection/config", 200, other(host=PUBLIC, port=2222, keys=[fake_key(952)]))
+    res = ident.set_url(NEW_URL + "/")
+    assert (res.old_url, res.url, res.server_id) == (URL, NEW_URL, SERVER_ID) and res.changed
+    assert t.paths() == ["POST /auth/challenge", "POST /auth/verify",
+                         "GET /connection/config", "GET /connection/config"]
+    assert all(r["url"].startswith(NEW_URL + "/") for r in t.requests)
+    assert [r["query"] for r in t.requests[2:]] == ["project=demo", "project=outro"]
+    assert [c.binding_id for c in res.connections] == [DEMO_BINDING, OTHER_BINDING]
+    assert res.host_keys_changed == [OTHER_BINDING]
+    hc = read_home_config(ident.home)
+    assert hc.manager_url == NEW_URL and [b.id for b in hc.bindings] == [DEMO_BINDING, OTHER_BINDING]
+    text = ident.home.ssh_config.read_text("utf-8")
+    assert text.count(f"HostName {PUBLIC}") == 2 and "127.0.0.1" not in text
+    assert fake_key(952) in ident.home.known_hosts.read_text()
+    saved = json.loads(ident.home.connection_file(OTHER_BINDING).read_text("utf-8"))
+    assert saved["ssh"]["host"] == PUBLIC
+    # repetir com a mesma URL só confere e atualiza as conexões
+    t.routes[("GET", "/connection/config")].clear()
+    t.on("GET", "/connection/config", 200, conn_data(host=PUBLIC, port=2222))
+    t.on("GET", "/connection/config", 200, other(host=PUBLIC, port=2222, keys=[fake_key(952)]))
+    again = ident.set_url(NEW_URL)
+    assert not again.changed and again.host_keys_changed == []
+
+
+def test_set_url_without_bindings_only_logs_in(tmp_path):
+    t = ScriptedTransport()
+    ident = enrolled(tmp_path, t)
+    t.login_ok(scope="pending")
+    res = ident.set_url(NEW_URL)
+    assert res.connections == [] and t.paths() == ["POST /auth/challenge", "POST /auth/verify"]
+    assert read_home_config(ident.home).manager_url == NEW_URL
+
+
+def test_set_url_writes_nothing_when_a_check_fails(tmp_path):
+    t = ScriptedTransport()
+    ident = bound(tmp_path, t)
+    before = snapshot(ident)
+    # outro servidor: recusado antes de assinar
+    t.on("POST", "/auth/challenge", 200, challenge_body(server_id="outro-servidor"))
+    with pytest.raises(ServerMismatch, match="outro server_id"):
+        ident.set_url(NEW_URL)
+    assert t.paths() == ["POST /auth/challenge"] and snapshot(ident) == before
+    # sem rede
+    t.routes.clear()
+    t.fail = ConnectionRefusedError("recusada")
+    with pytest.raises(ManagerUnavailable):
+        ident.set_url(NEW_URL)
+    t.fail = None
+    assert snapshot(ident) == before
+    # o segundo vínculo recusado
+    t.login_ok().on("GET", "/connection/config", 200, conn_data(host=PUBLIC, port=2222))
+    t.on("GET", "/connection/config", 404, {"status": "not_found"})
+    with pytest.raises(ManagerRefused, match="outro"):
+        ident.set_url(NEW_URL)
+    assert snapshot(ident) == before
+    # outro vínculo para o mesmo projeto
+    t.routes[("GET", "/connection/config")].clear()
+    t.on("GET", "/connection/config", 200, conn_data("b-outro", host=PUBLIC, port=2222))
+    with pytest.raises(RefusedError, match="outro vínculo"):
+        ident.set_url(NEW_URL)
+    assert snapshot(ident) == before
+    # conexão inválida
+    t.routes[("GET", "/connection/config")].clear()
+    t.on("GET", "/connection/config", 200, conn_data(host="tem espaço", port=2222))
+    with pytest.raises(ConnectionConfigError):
+        ident.set_url(NEW_URL)
+    assert snapshot(ident) == before
+    # URL inválida: nada enviado
+    t.requests.clear()
+    with pytest.raises(ManagerUrlError):
+        ident.set_url("http://10.0.0.5:8740")
+    assert t.requests == [] and snapshot(ident) == before
+
+
+def test_set_url_keeps_https_with_the_stored_ca(tmp_path):
+    t = ScriptedTransport()
+    ident = enrolled(tmp_path, t)
+    hc = read_home_config(ident.home)
+    write_home_config(ident.home, replace(hc, manager_url="https://ts.example.net",
+                                          ca_file=str(ident.home.ca_file)))
+    with pytest.raises(ConfigError, match="https"):
+        ident.set_url(NEW_URL)
+    assert t.requests == []
+    assert read_home_config(ident.home).manager_url == "https://ts.example.net"

@@ -6,7 +6,7 @@ Quem chama ``run`` pode entregar um ``Config`` pronto (``config=``), como entreg
 (``service_factory``): sem ``<home>`` não há sessão, então só os comandos de transporte
 funcionam com ele.
 
-Identidade (só com o ``<home>``): enroll, whoami, bind, logout, admin.
+Identidade (só com o ``<home>``): enroll, whoami, bind, logout, manager set-url, admin.
 Transporte: doctor, up, status, flush, pause, resume, teardown.
 Colaboração: init, changes, diff, publish, pull, history, show, rollback, audit.
 
@@ -78,7 +78,7 @@ CollabFactory = Callable[[Config, TransportService], CollabService]
 
 COLLAB_COMMANDS = {"init", "changes", "diff", "publish", "pull", "history", "show", "rollback",
                    "audit"}
-IDENTITY_COMMANDS = {"enroll", "whoami", "bind", "logout", "admin"}
+IDENTITY_COMMANDS = {"enroll", "whoami", "bind", "logout", "manager", "admin"}
 
 
 def default_service(cfg: Config) -> TransportService:
@@ -139,6 +139,11 @@ def build_parser() -> argparse.ArgumentParser:
     bd.add_argument("--wait", type=float, default=60.0, help="segundos esperando o cache")
     bd.add_argument("--json", action="store_true")
     sub.add_parser("logout", help="encerra a sessão atual")
+    mg = sub.add_parser("manager", help="endereço do Manager neste dispositivo")
+    mgsub = mg.add_subparsers(dest="action", required=True, metavar="ação")
+    su = mgsub.add_parser("set-url", help="troca a URL do Manager (mesmo servidor, conferido)")
+    su.add_argument("url", help="URL nova do Manager")
+    su.add_argument("--json", action="store_true")
 
     ad = sub.add_parser("admin", help="administração (admin)")
     adsub = ad.add_subparsers(dest="area", required=True, metavar="área")
@@ -803,6 +808,28 @@ def _run_identity(args: argparse.Namespace, home: Home, toolkit: Toolkit,
                           "Manager até expirar\n")
                 return EXIT_UNAVAILABLE
             out.write("sessão encerrada\n" if had else "nenhuma sessão ativa\n")
+        case "manager":
+            res = ident.set_url(args.url)
+            for binding_id in res.host_keys_changed:
+                err.write(f"tsm: aviso: a chave de host do servidor mudou para o vínculo "
+                          f"{binding_id} (recebida pela /connection/config)\n")
+            bindings = [{"binding": c.binding_id, "project_id": c.project_id,
+                         "transport": c.transport, "host": c.host, "port": c.port,
+                         "host_keys_changed": c.binding_id in res.host_keys_changed}
+                        for c in res.connections]
+            if args.json:
+                _dump(out, {"old_url": res.old_url, "url": res.url, "changed": res.changed,
+                            "server_id": res.server_id, "bindings": bindings})
+            else:
+                out.write(f"URL do Manager: {res.old_url} → {res.url}\n" if res.changed
+                          else f"URL do Manager sem mudança: {res.url}\n")
+                out.write(f"servidor conferido: {res.server_id}\n")
+                for b in bindings:
+                    where = f"{b['host']}:{b['port']}" if b["transport"] == "ssh" else "local"
+                    out.write(f"conexão atualizada: {b['binding']} ({b['project_id']}) em "
+                              f"{where}\n")
+                if bindings:
+                    out.write("'tsm up' retoma as sessões com o endereço novo\n")
         case "admin":
             client = Identity(home, toolkit).session(read_home_config(home))[0]
             return _run_admin(args, AdminService(client), out, err)
