@@ -11,11 +11,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shlex
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,6 +32,19 @@ READ_TOOLS = {"journalctl", "ss", "iptables", "getent", "sha256sum", "date", "fi
 
 class AdminRefused(Exception):
     """Comando fora da lista fechada do canal de administração."""
+
+
+def expected_peer_ip(environ: Mapping[str, str]) -> str | None:
+    """``TSM_REMOTE_SERVER_PEER_IP``: IP de origem que o Manager tem de registrar (acesso
+    direto, sem túnel); ausente ou vazio, nada é comparado. Aceita a linha inteira do
+    ``SSH_CLIENT`` (``<ip> <porta> <porta>``) de uma conexão de administração."""
+    raw = (environ.get("TSM_REMOTE_SERVER_PEER_IP") or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(ipaddress.ip_address(raw.split()[0]))
+    except ValueError:
+        raise ValueError(f"TSM_REMOTE_SERVER_PEER_IP não é um endereço IP: {raw!r}") from None
 
 
 def allowed(argv: list[str]) -> bool:

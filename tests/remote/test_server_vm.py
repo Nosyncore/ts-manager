@@ -14,7 +14,10 @@ Ativação (sem estas variáveis a suíte é pulada):
   TSM_REMOTE_ADMIN_DOCKER     contêiner do host (ensaio local)
 Opcionais: TSM_REMOTE_SERVER_PROJECT (padrão vm-check), TSM_REMOTE_SERVER_BIND (endereço
 das portas no host, padrão 127.0.0.1), TSM_REMOTE_SERVER_SSHD_SHA256 (hash do
-sshd_config do host antes da instalação) e TSM_REMOTE_ADMIN_LOG (registro dos comandos).
+sshd_config do host antes da instalação), TSM_REMOTE_SERVER_PEER_IP (IP de origem desta
+máquina, com a API e o SSH acessados direto, sem túnel: o 429 e as linhas ``request`` do
+journald têm de mostrá-lo; o ``SSH_CLIENT`` de uma conexão de administração serve) e
+TSM_REMOTE_ADMIN_LOG (registro dos comandos).
 
 Cobre: HTTPS e CA conferida; cadastro, aprovação, bind, publicação e pull; donos e modos
 do tree/ vistos do host (diretórios aninhados antes e depois da primeira sincronização);
@@ -42,7 +45,13 @@ import pytest
 from tests.integration.conftest import wait_until
 from tests.integration_ssh.conftest import SSH_DIR
 from tests.integration_ssh.device_box import GATE_MESSAGE, KEYS_DIR, reaches_gate
-from tests.remote.server_vm import Admin, RemoteBox, RemoteContainer, RemotePc
+from tests.remote.server_vm import (
+    Admin,
+    RemoteBox,
+    RemoteContainer,
+    RemotePc,
+    expected_peer_ip,
+)
 from tsm_client.adapters.mutagen import pins
 from tsm_client.cli import EXIT_IDENTITY, EXIT_REFUSED
 from tsm_common.x509 import fingerprint, single_certificate
@@ -52,6 +61,7 @@ pytestmark = [pytest.mark.remote, pytest.mark.timeout(3600)]
 
 PROJECT = os.environ.get("TSM_REMOTE_SERVER_PROJECT", "vm-check")
 BIND = os.environ.get("TSM_REMOTE_SERVER_BIND", "127.0.0.1")
+PEER_IP = expected_peer_ip(os.environ)
 SPELLS = "data/scripts/spells.lua"
 CAPABILITIES = {"cap_chown", "cap_dac_override", "cap_fowner", "cap_kill", "cap_setgid",
                 "cap_setuid", "cap_sys_chroot"}
@@ -355,13 +365,20 @@ def test_rate_limit_and_proxy_headers(target, box):
     body = json.dumps({"purpose": "login", "fingerprint": "SHA256:" + "A" * 43}).encode()
     headers = {"Content-Type": "application/json", "X-Forwarded-For": "203.0.113.7",
                "Forwarded": "for=203.0.113.8", "X-Real-IP": "203.0.113.9"}
+    since = box.host_now()
     statuses = [https(target, "/auth/challenge", headers=headers, body=body, method="POST")
                 for _ in range(25)]
     assert 429 in statuses
     events = box.audit("rate_limited")
     peer = events[-1]["ip"]
     assert peer not in ("203.0.113.7", "203.0.113.8", "203.0.113.9"), peer
-    print(f"\nIP de origem visto pelo Manager pelo túnel: {peer}")
+    if PEER_IP is None:
+        print(f"\nIP de origem visto pelo Manager pelo túnel: {peer}")
+    else:
+        assert peer == PEER_IP, peer
+        journal = box.journal(since)
+        assert f"request ip={PEER_IP} " in journal, journal[-2000:]
+        print(f"\nIP de origem visto pelo Manager, igual ao esperado: {peer}")
     world["peer"] = peer
 
 

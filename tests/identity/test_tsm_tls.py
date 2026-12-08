@@ -96,6 +96,7 @@ def world(tmp_path):
     try:
         yield srv, pc, res
     finally:
+        pc.tsm("teardown", "--stop-daemon", expect=None)
         srv.stop()
 
 
