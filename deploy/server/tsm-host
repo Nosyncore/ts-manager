@@ -17,6 +17,15 @@ Uso:
         imagem tsm-server:<versão>-<commit> a partir de um git archive do commit
     tsm-host image --use-previous [--dry-run]
         volta para a imagem anterior (troca TSM_IMAGE e TSM_PREVIOUS_IMAGE)
+    tsm-host config --ssh-host H [--ssh-port N] [--dry-run]
+        troca só ssh.host e ssh.port na config do Manager (dono, modo e o resto da config
+        mantidos; o valor anterior fica no registro); vale no próximo
+        systemctl restart tsm-server
+    tsm-host reset-state --confirm /srv/tsm [--from <diretório>] [--dry-run]
+        com o serviço parado, move manager/ e projects/ (banco e projetos) para
+        /var/lib/tsm-host/reset-<data>/, mantendo etc/, tls/, ssh/ e backups/; a subida
+        seguinte cria um banco novo (server_id novo). --from devolve um estado movido antes
+        (o que estiver no lugar vai para outro reset-<data>/)
     tsm-host uninstall host [--remove-state --confirm /srv/tsm] [--dry-run]
     tsm-host uninstall docker [--dry-run]
         desfazem só o que este programa instalou (lista em /var/lib/tsm-host/installed.json)
@@ -48,6 +57,7 @@ import tempfile
 import tomllib
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_REFUSED = 0, 1, 2, 3
@@ -68,6 +78,11 @@ CLI_NAME = "tsm-server-cli"
 CLI_PATH = f"/usr/local/sbin/{CLI_NAME}"
 RECORD_DIR = "/var/lib/tsm-host"
 RECORD = f"{RECORD_DIR}/installed.json"
+RESET_PREFIX = f"{RECORD_DIR}/reset-"
+RESET_DIRS = ("manager", "projects")
+RESTORE_PREFIX = ".tsm-restore-"
+CONTAINER = "tsm-server"
+HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 DOCKER = "/usr/bin/docker"
 DOCKER_PACKAGES = {
@@ -237,6 +252,15 @@ class Host:
     def rmtree(self, path: str) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
+    def move(self, src: str, dst: str) -> None:
+        os.rename(src, dst)  # mesmo sistema de arquivos: dono e modos mantidos
+
+    def same_fs(self, a: str, b: str) -> bool:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+
+    def now(self) -> str:
+        return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
     def mkdtemp(self, prefix: str, parent: str) -> str:
         return tempfile.mkdtemp(prefix=prefix, dir=parent)
 
@@ -282,6 +306,9 @@ class DryRunHost:
 
     def rmtree(self, path) -> None:
         self._show(f"removeria {path}/ e o conteúdo")
+
+    def move(self, src, dst) -> None:
+        self._show(f"moveria {src} para {dst}")
 
     def mkdtemp(self, prefix, parent) -> str:
         return f"{parent}/{prefix}XXXXXX"
@@ -958,6 +985,13 @@ def _uid_range(config: bytes) -> tuple[int, int]:
         raise Refused(f"{CONFIG}: provisioner.uid_range ilegível") from None
 
 
+def _check_config_owner(host) -> None:
+    st = host.lstat(CONFIG)
+    if st.kind != "file" or (st.uid, st.gid, st.mode) != (0, MANAGER_GID, 0o640):
+        raise Refused(f"{CONFIG}: esperado arquivo 0:{MANAGER_GID} 0640, encontrado "
+                      f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}")
+
+
 def _check_dir(host, path: str, *, exact: int | None) -> bool:
     """True se o diretório existe e serve; False se não existe; recusa se diverge."""
     st = host.lstat(path)
@@ -1016,10 +1050,7 @@ def host_install(host, args) -> int:
     state_exists = _check_dir(host, STATE, exact=None)
     etc_exists = _check_dir(host, STATE_ETC, exact=0o755)
     if existing_config is not None:
-        st = host.lstat(CONFIG)
-        if st.kind != "file" or (st.uid, st.gid, st.mode) != (0, MANAGER_GID, 0o640):
-            raise Refused(f"{CONFIG}: esperado arquivo 0:{MANAGER_GID} 0640, encontrado "
-                          f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}")
+        _check_config_owner(host)
         if existing_config != config:
             raise Refused(f"{CONFIG} existe com outro conteúdo (use --keep-config para "
                           "mantê-lo)")
@@ -1117,11 +1148,160 @@ def host_uninstall(host, args) -> int:
             host.rmtree(STATE)
         else:
             host.say(f"{STATE} não foi criado por tsm-host; mantido")
-    elif host.lstat(STATE) is not None:
-        host.say(f"estado mantido em {STATE}")
+        for moved in entry.get("resets", []):
+            host.rmtree(moved)
+    else:
+        if host.lstat(STATE) is not None:
+            host.say(f"estado mantido em {STATE}")
+        for moved in entry.get("resets", []):
+            if host.lstat(moved) is not None:
+                host.say(f"estado anterior mantido em {moved}")
     record.pop("host")
     save_record(host, record)
     host.say("servidor removido do host")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- config
+
+
+def valid_ssh_host(value: str) -> bool:
+    """Como o Manager confere ``ssh.host``: endereço IP ou nome DNS, até 253 caracteres."""
+    if not 0 < len(value) <= 253:
+        return False
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        pass
+    return all(HOST_LABEL_RE.fullmatch(label) for label in value.split("."))
+
+
+def _installed_entry(host) -> tuple[dict, dict]:
+    record = load_record(host)
+    entry = record.get("host")
+    if not entry:
+        raise Refused("nenhum servidor instalado por tsm-host; rode antes 'tsm-host install'")
+    return record, entry
+
+
+def host_config(host, args) -> int:
+    require_root(host)
+    if not valid_ssh_host(args.ssh_host):
+        raise UsageError(f"--ssh-host precisa ser um IP ou nome DNS: {args.ssh_host!r}")
+    if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
+        raise UsageError("--ssh-port fora de 1-65535")
+    record, entry = _installed_entry(host)
+    data = host.read(CONFIG)
+    if data is None:
+        raise Refused(f"{CONFIG} ausente")
+    _check_config_owner(host)
+    try:
+        config = json.loads(data)
+    except ValueError:
+        raise Refused(f"{CONFIG}: JSON inválido") from None
+    ssh = config.get("ssh") if isinstance(config, dict) else None
+    if not isinstance(ssh, dict) or not isinstance(ssh.get("host"), str):
+        raise Refused(f"{CONFIG} sem ssh.host")
+    old_host, old_port = ssh["host"], ssh.get("port", 22)
+    port = old_port if args.ssh_port is None else args.ssh_port
+    if (old_host, old_port) == (args.ssh_host, port):
+        host.say(f"ssh.host e ssh.port já são {old_host} e {old_port}; nada a fazer")
+        return EXIT_OK
+    ssh["host"], ssh["port"] = args.ssh_host, port
+    host.write(CONFIG, (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+               mode=0o640, gid=MANAGER_GID)
+    entry["ssh_previous"] = {"host": old_host, "port": old_port}
+    save_record(host, record)
+    host.say(f"ssh.host: {old_host} → {args.ssh_host}"
+             + (f"; ssh.port: {old_port} → {port}" if port != old_port else ""))
+    host.say("vale depois de: systemctl restart tsm-server; desfazer: tsm-host config "
+             f"--ssh-host {old_host} --ssh-port {old_port}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- reset-state
+
+
+def _service_active(host) -> bool:
+    state = host.run(["systemctl", "is-active", SERVICE]).out.strip()
+    running = host.run([DOCKER, "container", "inspect", "-f", "{{.State.Running}}",
+                        CONTAINER])
+    return state in ("active", "activating", "deactivating", "reloading", "refreshing") or (
+        running.code == 0 and running.out.strip() == "true")
+
+
+def _moved_state(host, entry: dict, path: str) -> list[str]:
+    """Conteúdo de um diretório criado por um reset anterior, conferido."""
+    if path not in entry.get("resets", []):
+        raise Refused(f"{path} não é um estado movido por tsm-host reset-state")
+    st = host.lstat(path)
+    if st is None or (st.kind, st.uid, st.gid, st.mode) != ("dir", 0, 0, 0o700):
+        found = "ausente" if st is None else f"{st.kind} {st.uid}:{st.gid} {st.mode:04o}"
+        raise Refused(f"{path}: esperado diretório root:root 0700, encontrado {found}")
+    names = host.listdir(path) or []
+    extra = [n for n in names if n not in RESET_DIRS]
+    if extra or not names:
+        raise Refused(f"{path}: esperado só {' e '.join(RESET_DIRS)}, encontrado "
+                      f"{', '.join(names) or 'nada'}")
+    for name in names:
+        if host.lstat(f"{path}/{name}").kind != "dir":
+            raise Refused(f"{path}/{name} não é um diretório")
+    return names
+
+
+def reset_state(host, args) -> int:
+    require_root(host)
+    if args.confirm != STATE:
+        raise UsageError(f"reset-state exige --confirm {STATE}")
+    record, entry = _installed_entry(host)
+    if not _check_dir(host, STATE, exact=None):
+        raise Refused(f"{STATE} ausente")
+    if _service_active(host):
+        raise Refused(f"{SERVICE} ativo; pare antes: systemctl stop tsm-server")
+    leftovers = [n for n in host.listdir(STATE) or [] if n.startswith(RESTORE_PREFIX)]
+    if leftovers:
+        raise Refused(f"restauração interrompida em {STATE} ({', '.join(leftovers)}); "
+                      "resolva antes (README, seção Backup)")
+    back = _moved_state(host, entry, args.from_dir) if args.from_dir else []
+    present = []
+    for name in RESET_DIRS:
+        st = host.lstat(f"{STATE}/{name}")
+        if st is None:
+            continue
+        if st.kind != "dir":
+            raise Refused(f"{STATE}/{name}: esperado diretório, encontrado {st.kind}")
+        present.append(name)
+    if not present and not back:
+        host.say(f"nada em {STATE} para mover ({' e '.join(RESET_DIRS)} ausentes); nada a "
+                 "fazer")
+        return EXIT_OK
+    target = f"{RESET_PREFIX}{host.now()}"
+    if present:
+        if host.lstat(target) is not None:
+            raise Refused(f"{target} já existe; repita em um segundo")
+        if not host.same_fs(STATE, RECORD_DIR):
+            raise Refused(f"{STATE} e {RECORD_DIR} não estão no mesmo sistema de arquivos")
+        host.mkdir(target, mode=0o700)
+        for name in present:
+            host.move(f"{STATE}/{name}", f"{target}/{name}")
+        entry["resets"] = [*entry.get("resets", []), target]
+    for name in back:
+        host.move(f"{args.from_dir}/{name}", f"{STATE}/{name}")
+    if back:
+        host.rmdir(args.from_dir)
+        entry["resets"] = [p for p in entry["resets"] if p != args.from_dir]
+    save_record(host, record)
+    if present:
+        host.say(f"{', '.join(n + '/' for n in present)} movidos para {target}; mantidos "
+                 "etc/, tls/, ssh/ e backups/")
+    if back:
+        host.say(f"estado de {args.from_dir} devolvido a {STATE}")
+        host.say("próximo: systemctl start tsm-server")
+    else:
+        host.say("próximo: systemctl start tsm-server (banco novo, server_id novo) e "
+                 "tsm-server-cli init-project; desfazer: systemctl stop tsm-server e "
+                 f"tsm-host reset-state --confirm {STATE} --from {target}")
     return EXIT_OK
 
 
@@ -1257,6 +1437,14 @@ def build_parser() -> argparse.ArgumentParser:
     img.add_argument("--sha256")
     img.add_argument("--use-previous", action="store_true")
     img.add_argument("--dry-run", action="store_true")
+    cf = sub.add_parser("config", help="troca ssh.host e ssh.port na config do Manager")
+    cf.add_argument("--ssh-host", required=True)
+    cf.add_argument("--ssh-port", type=int)
+    cf.add_argument("--dry-run", action="store_true")
+    rs = sub.add_parser("reset-state", help="move o banco e os projetos para fora do estado")
+    rs.add_argument("--confirm")
+    rs.add_argument("--from", dest="from_dir")
+    rs.add_argument("--dry-run", action="store_true")
     un = sub.add_parser("uninstall", help="desfaz o que tsm-host instalou")
     un.add_argument("part", choices=("host", "docker"))
     un.add_argument("--remove-state", action="store_true")
@@ -1276,7 +1464,8 @@ def main(argv: list[str] | None = None, host=None) -> int:
     elif getattr(args, "dry_run", False):
         host = DryRunHost(host)
     handlers = {"check": lambda h, a: check(h), "docker": docker_install,
-                "install": host_install, "image": image_build}
+                "install": host_install, "image": image_build, "config": host_config,
+                "reset-state": reset_state}
     try:
         if args.command == "check":
             require_root(host)

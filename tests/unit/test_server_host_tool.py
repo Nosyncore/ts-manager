@@ -2,8 +2,8 @@
 
 O ``FakeHost`` simula o sistema de arquivos, os pacotes do ``dpkg``, o ``apt``, o
 ``docker`` e o ``systemctl``, e registra cada alteração. Assim, o levantamento só de
-leitura, a instalação do Docker, a do servidor, o build da imagem e a desinstalação são
-verificados sem root, sem Docker e sem a VM.
+leitura, a instalação do Docker, a do servidor, o build da imagem, a troca do endereço SSH,
+o zeramento do estado e a desinstalação são verificados sem root, sem Docker e sem a VM.
 """
 
 from __future__ import annotations
@@ -102,9 +102,12 @@ class FakeHost:
     images: dict = field(default_factory=dict)  # tag -> revisão
     codes: dict = field(default_factory=dict)   # prefixo do argv -> código
     stderr: dict = field(default_factory=dict)  # prefixo do argv -> stderr com código 0
+    outputs: dict = field(default_factory=dict)  # prefixo do argv -> stdout com código 0
     forward: dict = field(default_factory=lambda: {"iptables": "ACCEPT",
                                                    "ip6tables": "ACCEPT"})
     downloads: int = 0
+    clock: str = "20261207T120000Z"
+    one_fs: bool = True
     dry_run = False
 
     def __post_init__(self) -> None:
@@ -212,6 +215,19 @@ class FakeHost:
         self.fs[dest] = Node("dir", mode=0o755)
         self.fs[f"{dest}/agent"] = Node("dir", mode=0o755)
 
+    def now(self):
+        return self.clock
+
+    def same_fs(self, a, b):
+        return self.one_fs
+
+    def move(self, src, dst):
+        self._parent_ok(dst)
+        assert dst not in self.fs and src in self.fs, (src, dst)
+        self.changes.append(["move", src, dst])
+        for p in [p for p in self.fs if p == src or p.startswith(src + "/")]:
+            self.fs[dst + p[len(src):]] = self.fs.pop(p)
+
     def download(self, url):
         assert url == T.DOCKER_KEY_URL
         self.downloads += 1
@@ -226,6 +242,9 @@ class FakeHost:
         for prefix, err in self.stderr.items():
             if tuple(argv[:len(prefix)]) == prefix:
                 return T.Result(0, "", err)
+        for prefix, out in self.outputs.items():
+            if tuple(argv[:len(prefix)]) == prefix:
+                return T.Result(0, out)
         tool = argv[0]
         if tool == "dpkg-query":
             names = argv[4:] if len(argv) > 4 else sorted(self.packages)
@@ -829,6 +848,213 @@ def test_host_uninstall_keeps_a_state_it_did_not_create():
     assert T.STATE in host.fs and "não foi criado por tsm-host" in output(host)
 
 
+# ---------------------------------------------------------------- config
+
+
+def configured_host() -> FakeHost:
+    host = installed_host()
+    assert run(host, *INSTALL) == 0
+    host.changes.clear()
+    host.lines.clear()
+    return host
+
+
+def test_config_changes_only_the_ssh_address():
+    host = configured_host()
+    assert run(host, "config", "--ssh-host", "147.15.83.232") == 0, output(host)
+    assert host.read(T.CONFIG) == T.manager_config((DEPLOY / "manager.json").read_bytes(),
+                                                    "147.15.83.232", 2222, ["vm-check"])
+    node = host.fs[T.CONFIG]
+    assert (node.uid, node.gid, node.mode) == (0, 19000, 0o640)
+    assert json.loads(host.read(T.RECORD))["host"]["ssh_previous"] == {"host": "127.0.0.1",
+                                                                       "port": 2222}
+    text = output(host)
+    assert "ssh.host: 127.0.0.1 → 147.15.83.232" in text and "ssh.port" not in text
+    assert "systemctl restart tsm-server" in text
+    assert "tsm-host config --ssh-host 127.0.0.1 --ssh-port 2222" in text
+    assert {c[0] for c in host.changes} == {"write"}  # nada reiniciado
+    host.changes.clear()
+    assert run(host, "config", "--ssh-host", "147.15.83.232") == 0
+    assert host.unchanged() and "nada a fazer" in output(host)
+    assert run(host, "config", "--ssh-host", "ts.example.net", "--ssh-port", "22") == 0
+    cfg = parsed(host.read(T.CONFIG))
+    assert (cfg["ssh"]["host"], cfg["ssh"]["port"]) == ("ts.example.net", 22)
+    assert "ssh.port: 2222 → 22" in output(host)
+    assert json.loads(host.read(T.RECORD))["host"]["ssh_previous"] == {
+        "host": "147.15.83.232", "port": 2222}
+
+
+def test_config_dry_run_changes_nothing():
+    host = configured_host()
+    assert run(host, "config", "--ssh-host", "147.15.83.232", "--dry-run") == 0
+    assert host.unchanged()
+    assert f"[dry-run] gravaria {T.CONFIG}" in output(host)
+    assert "ssh.host: 127.0.0.1 → 147.15.83.232" in output(host)
+
+
+@pytest.mark.parametrize("setup, expected", [
+    (lambda h: h.fs.pop(T.CONFIG), "manager.json ausente"),
+    (lambda h: setattr(h.fs[T.CONFIG], "mode", 0o644), "0:19000 0640"),
+    (lambda h: setattr(h.fs[T.CONFIG], "gid", 0), "0:19000 0640"),
+    (lambda h: setattr(h.fs[T.CONFIG], "data", b"{"), "JSON inválido"),
+    (lambda h: setattr(h.fs[T.CONFIG], "data", b'{"ssh": 1}'), "sem ssh.host"),
+    (lambda h: h.fs.pop(T.RECORD), "nenhum servidor instalado"),
+])
+def test_config_refusals_change_nothing(setup, expected):
+    host = configured_host()
+    setup(host)
+    assert run(host, "config", "--ssh-host", "147.15.83.232") == 3, output(host)
+    assert expected in output(host)
+    assert host.unchanged()
+
+
+@pytest.mark.parametrize("args", [
+    ("config",),
+    ("config", "--ssh-host", "tem espaço"),
+    ("config", "--ssh-host", "-x.example.net"),
+    ("config", "--ssh-host", "x" * 254),
+    ("config", "--ssh-host", "h", "--ssh-port", "0"),
+    ("config", "--ssh-host", "h", "--ssh-port", "65536"),
+])
+def test_config_usage_errors(args):
+    host = configured_host()
+    assert run(host, *args) == 2
+    assert host.unchanged()
+    assert run(FakeHost(uid=1000), "config", "--ssh-host", "h") == 2
+
+
+# ---------------------------------------------------------------- reset-state
+
+
+RESET = ("reset-state", "--confirm", "/srv/tsm")
+
+
+def state_host() -> FakeHost:
+    """Servidor instalado e já usado: banco, projeto, TLS, chave de host e backups."""
+    host = configured_host()
+    for name, uid, mode in (("manager", 19000, 0o700), ("projects", 19000, 0o755),
+                            ("tls", 0, 0o755), ("ssh", 0, 0o755), ("backups", 0, 0o700)):
+        host.fs[f"{T.STATE}/{name}"] = Node("dir", uid=uid, gid=uid, mode=mode)
+    host.file(f"{T.STATE}/manager/tsm.db", b"banco", uid=19000, gid=19000, mode=0o600)
+    host.fs[f"{T.STATE}/projects/vm-check"] = Node("dir", uid=19000, gid=19000, mode=0o755)
+    host.file(f"{T.STATE}/tls/server.crt", b"cert")
+    host.file(f"{T.STATE}/ssh/ssh_host_ed25519_key", b"chave", mode=0o600)
+    host.file(f"{T.STATE}/backups/tsm-backup-1.tar", b"tar", mode=0o600)
+    host.changes.clear()
+    return host
+
+
+def test_reset_state_moves_only_the_test_state():
+    host = state_host()
+    config = host.read(T.CONFIG)
+    assert run(host, *RESET) == 0, output(host)
+    target = f"{T.RECORD_DIR}/reset-{host.clock}"
+    st = host.lstat(target)
+    assert (st.kind, st.uid, st.gid, st.mode) == ("dir", 0, 0, 0o700)
+    assert host.read(f"{target}/manager/tsm.db") == b"banco"
+    assert host.fs[f"{target}/manager"].uid == 19000  # dono e modo mantidos
+    assert f"{target}/projects/vm-check" in host.fs
+    for gone in ("manager", "projects"):
+        assert f"{T.STATE}/{gone}" not in host.fs
+    assert host.read(T.CONFIG) == config
+    for kept in ("tls/server.crt", "ssh/ssh_host_ed25519_key", "backups/tsm-backup-1.tar"):
+        assert host.read(f"{T.STATE}/{kept}") is not None, kept
+    assert json.loads(host.read(T.RECORD))["host"]["resets"] == [target]
+    assert ["systemctl", "is-active", T.SERVICE] in host.reads
+    assert [c[0] for c in host.changes] == ["mkdir", "move", "move", "write"]
+    text = output(host)
+    assert "init-project" in text and f"--from {target}" in text
+    host.changes.clear()
+    assert run(host, *RESET) == 0
+    assert host.unchanged() and "nada a fazer" in output(host)
+
+
+def test_reset_state_from_brings_the_previous_state_back():
+    host = state_host()
+    assert run(host, *RESET) == 0
+    first = f"{T.RECORD_DIR}/reset-{host.clock}"
+    host.fs[f"{T.STATE}/manager"] = Node("dir", uid=19000, gid=19000, mode=0o700)
+    host.file(f"{T.STATE}/manager/tsm.db", b"banco novo", uid=19000, gid=19000, mode=0o600)
+    host.clock = "20261207T130000Z"
+    assert run(host, *RESET, "--from", first) == 0, output(host)
+    second = f"{T.RECORD_DIR}/reset-20261207T130000Z"
+    assert host.read(f"{T.STATE}/manager/tsm.db") == b"banco"
+    assert f"{T.STATE}/projects/vm-check" in host.fs
+    assert host.read(f"{second}/manager/tsm.db") == b"banco novo"
+    assert first not in host.fs
+    assert json.loads(host.read(T.RECORD))["host"]["resets"] == [second]
+    assert f"devolvido a {T.STATE}" in output(host)
+    # sem nada no lugar, só devolve
+    host.clock = "20261207T140000Z"
+    assert run(host, *RESET) == 0
+    third = f"{T.RECORD_DIR}/reset-20261207T140000Z"
+    assert run(host, *RESET, "--from", third) == 0
+    assert host.read(f"{T.STATE}/manager/tsm.db") == b"banco"
+    assert json.loads(host.read(T.RECORD))["host"]["resets"] == [second]
+
+
+def test_reset_state_dry_run_changes_nothing():
+    host = state_host()
+    assert run(host, *RESET, "--dry-run") == 0
+    assert host.unchanged()
+    assert f"[dry-run] moveria {T.STATE}/manager para {T.RECORD_DIR}/reset-" in output(host)
+
+
+@pytest.mark.parametrize("setup, args, expected", [
+    (lambda h: h.outputs.update({("systemctl", "is-active"): "active\n"}), (), "ativo"),
+    (lambda h: h.outputs.update({(T.DOCKER, "container", "inspect"): "true\n"}), (),
+     "ativo"),
+    (lambda h: h.fs.update({f"{T.STATE}/.tsm-restore-1": Node("dir", mode=0o700)}), (),
+     "restauração interrompida"),
+    (lambda h: h.fs.update({f"{T.STATE}/projects": Node("link")}), (), "projects"),
+    (lambda h: setattr(h, "one_fs", False), (), "mesmo sistema de arquivos"),
+    (lambda h: h.fs.pop(T.RECORD), (), "nenhum servidor instalado"),
+    (lambda h: h.fs.update({f"{T.RECORD_DIR}/reset-{h.clock}": Node("dir", mode=0o700)}), (),
+     "já existe"),
+    (lambda h: None, ("--from", f"{T.RECORD_DIR}/reset-20260101T000000Z"),
+     "não é um estado movido"),
+])
+def test_reset_state_refusals_change_nothing(setup, args, expected):
+    host = state_host()
+    setup(host)
+    assert run(host, *RESET, *args) == 3, output(host)
+    assert expected in output(host)
+    assert host.unchanged()
+
+
+def test_reset_state_from_refuses_a_changed_directory():
+    host = state_host()
+    assert run(host, *RESET) == 0
+    target = f"{T.RECORD_DIR}/reset-{host.clock}"
+    host.file(f"{target}/extra", b"x")
+    host.changes.clear()
+    assert run(host, *RESET, "--from", target) == 3
+    assert "extra" in output(host) and host.unchanged()
+    del host.fs[f"{target}/extra"]
+    host.fs[target].mode = 0o755
+    assert run(host, *RESET, "--from", target) == 3
+    assert "0700" in output(host) and host.unchanged()
+
+
+@pytest.mark.parametrize("args", [("reset-state",), ("reset-state", "--confirm", "/srv")])
+def test_reset_state_usage_errors(args):
+    host = state_host()
+    assert run(host, *args) == 2
+    assert host.unchanged()
+
+
+def test_host_uninstall_keeps_moved_states_unless_removing_the_state():
+    host = state_host()
+    assert run(host, *RESET) == 0
+    target = f"{T.RECORD_DIR}/reset-{host.clock}"
+    assert run(host, "uninstall", "host") == 0
+    assert target in host.fs and f"estado anterior mantido em {target}" in output(host)
+    host = state_host()
+    assert run(host, *RESET) == 0
+    assert run(host, "uninstall", "host", "--remove-state", "--confirm", T.STATE) == 0
+    assert target not in host.fs and T.RECORD_DIR not in host.fs
+
+
 # ---------------------------------------------------------------- image
 
 
@@ -963,5 +1189,12 @@ def test_real_host_reads_and_dry_run_wrapper(tmp_path):
     dry = T.DryRunHost(host)
     dry.write(str(tmp_path / "b"), b"y", mode=0o644)
     dry.remove(str(tmp_path / "a"))
+    dry.move(str(tmp_path / "a"), str(tmp_path / "c"))
     assert not (tmp_path / "b").exists() and (tmp_path / "a").exists()
     assert "[dry-run] gravaria" in host.out.getvalue()
+    assert "[dry-run] moveria" in host.out.getvalue()
+    assert host.same_fs(str(tmp_path / "a"), str(tmp_path))
+    (tmp_path / "d").mkdir()
+    host.move(str(tmp_path / "a"), str(tmp_path / "d" / "a"))
+    assert (tmp_path / "d" / "a").read_bytes() == b"x" and not (tmp_path / "a").exists()
+    assert len(host.now()) == 16 and host.now().endswith("Z")

@@ -23,6 +23,7 @@ padrão assim). Todo `ssh` ao host usa `-o UpdateHostKeys=no`, para não alterar
 | `/usr/local/sbin/tsm-server-cli` | `tsm-host install` |
 | imagem `tsm-server:<versão>-<commit>` (e a anterior) | `tsm-host image` |
 | `/var/lib/tsm-host/installed.json` (o que foi instalado, para o `uninstall`) | `tsm-host` |
+| `/var/lib/tsm-host/reset-<data>/` (banco e projetos tirados do estado, para desfazer) | `tsm-host reset-state` |
 
 As portas 443 (API, HTTPS) e 2222 (SSH dos dispositivos) são publicadas pelo Docker no
 endereço de `TSM_BIND` (`127.0.0.1` até a exposição). As portas publicadas pelo Docker
@@ -178,6 +179,10 @@ ssh -o UpdateHostKeys=no -o ExitOnForwardFailure=yes -N -L 127.0.0.1:8443:127.0.
 
 A URL do Manager fica `https://127.0.0.1:8443`, e o endereço SSH dos dispositivos na
 config do Manager precisa ser `127.0.0.1` porta 2222 enquanto o acesso for só pelo túnel.
+Para trocar esse endereço depois: `sudo python3 -I deploy/server/tsm-host config --ssh-host
+<endereço> [--ssh-port <porta>]` e `sudo systemctl restart tsm-server` (só `ssh.host` e
+`ssh.port` mudam; a saída mostra o comando que desfaz). Os PCs pegam o endereço novo com
+`tsm manager set-url` ou `tsm bind --project <projeto>`.
 
 ## 9. Logs
 
@@ -259,11 +264,42 @@ O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
   unit depende dele); o `check` seguinte mostra as cadeias do Docker no firewall. O
   serviço fica fora do ar por cerca de 20 a 30 s; nos PCs, o Mutagen retoma as sessões
   sozinho com o daemon de pé, ou com `tsm up` depois de o PC também ter sido desligado.
+- O limite da unit (cinco partidas em 300 s) conta também os `start` e `restart` manuais.
+  Depois de várias trocas seguidas (`config`, `reset-state`, imagem), um `restart` pode
+  ser recusado ("Start request repeated too quickly" no `journalctl -u tsm-server`):
+  `sudo systemctl reset-failed tsm-server` e repetir.
 
 ## Troca do IPv4
 
-Se o IPv4 público mudar (instância recriada): `sudo tsm-server-cli tls renew --ip <novo>
---ip 127.0.0.1` com a mesma CA, o endereço SSH na config do Manager e a URL nos PCs.
+Se o IPv4 público mudar (instância recriada), com a mesma CA:
+
+```bash
+sudo tsm-server-cli tls renew --ip <novo> --ip 127.0.0.1
+sudo python3 -I deploy/server/tsm-host config --ssh-host <novo>
+sudo systemctl restart tsm-server
+```
+
+Em cada PC, `tsm manager set-url https://<novo>` e `tsm up` (README do Client).
+
+## Zerar o estado
+
+Para recomeçar com o banco vazio, mantendo a CA, o certificado, a chave de host SSH, a
+config e os backups (o `server_id` muda, e os PCs cadastrados deixam de valer):
+
+```bash
+sudo systemctl stop tsm-server
+sudo python3 -I deploy/server/tsm-host reset-state --confirm /srv/tsm --dry-run
+sudo python3 -I deploy/server/tsm-host reset-state --confirm /srv/tsm
+sudo systemctl start tsm-server
+sudo tsm-server-cli init-project --project <projeto> --from <diretório do host com a revisão inicial>
+sudo tsm-server-cli verify
+```
+
+O `reset-state` recusa com o serviço ativo e move o banco e os projetos (`manager/` e
+`projects/`) para `/var/lib/tsm-host/reset-<data>/` (só root). Para desfazer, com o serviço
+parado: `tsm-host reset-state --confirm /srv/tsm --from /var/lib/tsm-host/reset-<data>` (o
+estado que estiver no lugar vai para outro `reset-<data>/`). O `uninstall host
+--remove-state` apaga também esses diretórios.
 
 ## Desfazer tudo
 

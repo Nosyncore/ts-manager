@@ -9,8 +9,9 @@ volumes) e as regras do ``iptables-persistent`` no formato das da imagem da Orac
   ``image`` a partir de um arquivo no formato do ``git archive`` com a árvore de trabalho;
 - a unit sem certificado (recusa e limite de reinícios), ``tsm-server-cli tls init``, a
   subida, a API pela porta publicada, ``init-project`` e ``journalctl -u tsm-server``;
-- backup pela unit, o timer, o rollback da imagem, o reload do ``netfilter-persistent`` e o
-  reinício do ``dockerd`` com o serviço de pé;
+- backup pela unit, o timer, a troca do endereço SSH na config (``tsm-host config``) e o
+  zeramento do estado de teste (``reset-state``), cada um com a volta, o rollback da imagem,
+  o reload do ``netfilter-persistent`` e o reinício do ``dockerd`` com o serviço de pé;
 - os dois ``uninstall`` e o ``check`` final igual à linha de base nos itens do procedimento.
 
 Com ``TSM_HOST_REHEARSAL_KEEP=1``, o contêiner fica de pé depois da subida (sem os
@@ -181,6 +182,21 @@ class Rehearsal:
                 return r.status
         except OSError:
             return None
+
+    def server_id(self, ca: Path) -> str:
+        context = ssl.create_default_context(cafile=str(ca))
+        with urllib.request.urlopen(f"https://127.0.0.1:{self.ports[443]}/health",
+                                    timeout=5, context=context) as r:
+            return json.loads(r.read())["server_id"]
+
+    def restart(self, what: str) -> None:
+        self.sh("systemctl restart tsm-server")
+        wait_until(lambda: self.health(world["ca"]) == 200, 300, 2, what)
+
+    def clear_start_limit(self) -> None:
+        """O limite da unit (5 partidas em 300 s) conta também os ``start``/``restart``
+        manuais; os passos seguintes do ensaio reiniciam o serviço de novo."""
+        self.sh("systemctl reset-failed tsm-server")
 
     def cleanup(self) -> None:
         docker("rm", "-f", self.name, check=False)
@@ -366,6 +382,75 @@ def test_backup_unit_and_timer(rehearsal):
 
 
 @pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
+def test_ssh_address_change_and_back(rehearsal):
+    port = str(rehearsal.ports[2222])
+
+    def announced() -> tuple[str, int]:
+        cfg = json.loads(rehearsal.sh("docker exec tsm-server cat /srv/ts/etc/manager.json"
+                                      ).stdout)
+        return cfg["ssh"]["host"], cfg["ssh"]["port"]
+
+    dry = rehearsal.tool("config", "--ssh-host", "localhost", "--dry-run").stdout
+    assert "[dry-run] gravaria /srv/tsm/etc/manager.json" in dry, dry
+    assert announced() == ("127.0.0.1", int(port))
+    out = rehearsal.tool("config", "--ssh-host", "localhost").stdout
+    assert "ssh.host: 127.0.0.1 → localhost" in out, out
+    assert rehearsal.sh("stat -c '%u:%g %a' /srv/tsm/etc/manager.json").stdout.strip() == \
+        "0:19000 640"
+    rehearsal.restart("subida com o endereço SSH novo")
+    assert announced() == ("localhost", int(port))
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    out = rehearsal.tool("config", "--ssh-host", "127.0.0.1", "--ssh-port", port).stdout
+    assert "ssh.host: localhost → 127.0.0.1" in out, out
+    rehearsal.restart("subida com o endereço SSH de volta")
+    assert announced() == ("127.0.0.1", int(port))
+    rehearsal.clear_start_limit()
+
+
+@pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
+def test_reset_state_starts_a_new_server_and_rolls_back(rehearsal):
+    ca = world["ca"]
+    before = rehearsal.server_id(ca)
+    reset = ("reset-state", "--confirm", "/srv/tsm")
+    refused = rehearsal.tool(*reset, check=False)
+    assert refused.returncode == 3 and "ativo" in refused.stdout, refused.stdout
+    rehearsal.sh("systemctl stop tsm-server")
+    dry = rehearsal.tool(*reset, "--dry-run").stdout
+    assert "[dry-run] moveria /srv/tsm/manager para /var/lib/tsm-host/reset-" in dry, dry
+    assert rehearsal.sh("test -d /srv/tsm/manager", check=False).returncode == 0
+    out = rehearsal.tool(*reset).stdout
+    moved = re.search(r"/var/lib/tsm-host/reset-\d{8}T\d{6}Z", out).group(0)
+    assert rehearsal.sh("ls /srv/tsm").stdout.split() == ["backups", "etc", "ssh", "tls"]
+    assert rehearsal.sh(f"stat -c '%u:%g %a' {moved}").stdout.strip() == "0:0 700"
+    start = time.monotonic()
+    rehearsal.sh("systemctl start tsm-server")
+    wait_until(lambda: rehearsal.health(ca) == 200, 300, 2, "subida com o estado zerado")
+    world["reset_start_s"] = round(time.monotonic() - start, 1)
+    fresh = rehearsal.server_id(ca)
+    assert fresh != before
+    rehearsal.sh(f"tsm-server-cli init-project --project {PROJECT} --from /var/tmp/r1")
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    rehearsal.sh("systemctl stop tsm-server")
+    time.sleep(1)  # outro segundo: o diretório do estado recém-criado tem outro nome
+    out = rehearsal.tool(*reset, "--from", moved).stdout
+    assert f"estado de {moved} devolvido a /srv/tsm" in out, out
+    newer = re.search(r"/var/lib/tsm-host/reset-\d{8}T\d{6}Z", out).group(0)
+    assert newer != moved
+    stat = rehearsal.sh("stat -c '%n %u:%g %a' /srv/tsm/manager /srv/tsm/projects").stdout
+    assert stat.split("\n")[:2] == ["/srv/tsm/manager 19000:19000 700",
+                                     "/srv/tsm/projects 19000:19000 755"], stat
+    record = json.loads(rehearsal.sh("cat /var/lib/tsm-host/installed.json").stdout)
+    assert record["host"]["resets"] == [newer], record
+    rehearsal.sh("systemctl start tsm-server")
+    wait_until(lambda: rehearsal.health(ca) == 200, 300, 2, "subida com o estado de volta")
+    assert rehearsal.server_id(ca) == before
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    rehearsal.clear_start_limit()
+    print(f"\nestado zerado: server_id novo, subida em {world['reset_start_s']} s; volta com "
+          "o server_id original")
+
+
+@pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
 def test_image_rollback(rehearsal, tmp_path):
     other = "f" * 40
     archive = tmp_path / "outro.tar"
@@ -428,6 +513,7 @@ def test_uninstall_returns_to_the_baseline(rehearsal):
     out = rehearsal.tool("uninstall", "host", "--remove-state", "--confirm", "/srv/tsm").stdout
     assert "servidor removido" in out, out
     assert rehearsal.sh("test -e /srv/tsm", check=False).returncode == 1
+    assert rehearsal.sh("ls /var/lib/tsm-host").stdout.split() == ["installed.json"]
     out = rehearsal.tool("uninstall", "docker").stdout
     assert "Docker removido" in out, out
     final = parse_check(rehearsal.check())
