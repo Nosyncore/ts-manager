@@ -15,11 +15,7 @@ from __future__ import annotations
 import io
 import json
 import os
-import random
 import shutil
-import statistics
-import sys
-import time
 import urllib.request
 from pathlib import Path
 
@@ -27,6 +23,7 @@ import pytest
 
 from tests.conftest import REPO_ROOT
 from tests.integration.conftest import pc_config, wait_until
+from tests.integration_ssh import traffic
 from tests.integration_ssh.conftest import (
     API_PORT,
     DEVS,
@@ -260,52 +257,6 @@ print(n == 0 and merged == crlf.replace(b"a = 1", b"a = 10").replace(b"d = 4", b
 # ----------------------------------------------------------------
 
 
-def _counter_config(alias: str, user: str, port: int, key_name: str, counts: Path) -> str:
-    proxy = Path(REPO_ROOT / "tests" / "fixtures" / "traffic" / "count_proxy.py").as_posix()
-    python = Path(sys.executable).as_posix()
-    return f"""Host {alias}
-  HostName 127.0.0.1
-  Port {port}
-  User {user}
-  ProxyCommand "{python}" "{proxy}" %h %p "{counts.as_posix()}"
-  IdentityFile ~/.ssh/{key_name}
-  IdentitiesOnly yes
-  UserKnownHostsFile ~/.ssh/known_hosts
-  GlobalKnownHostsFile /dev/null
-  StrictHostKeyChecking yes
-  BatchMode yes
-  PreferredAuthentications publickey
-  ClearAllForwardings yes
-  RequestTTY no
-"""
-
-
-def _total(counts: Path) -> int:
-    # o proxy troca o arquivo com os.replace; no Windows a leitura pode cair na troca
-    deadline = time.monotonic() + 2
-    while True:
-        try:
-            data = json.loads(counts.read_text("utf-8"))
-            return int(data["sent"]) + int(data["received"])
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.05)
-
-
-def _stable_total(counts: Path, quiet: float = 1.5, timeout: float = 120) -> int:
-    deadline = time.monotonic() + timeout
-    last, since = _total(counts), time.monotonic()
-    while time.monotonic() < deadline:
-        time.sleep(0.25)
-        cur = _total(counts)
-        if cur != last:
-            last, since = cur, time.monotonic()
-        elif time.monotonic() - since >= quiet:
-            return cur
-    return last
-
-
 def test_differential_traffic(tmp_path, sshd, mutagen_exe, ssh_dir):
     """Transporte puro (sem Manager), com as contas de dispositivo antigas do contêiner sshd."""
     c = sshd
@@ -319,16 +270,14 @@ def test_differential_traffic(tmp_path, sshd, mutagen_exe, ssh_dir):
     counts = tmp_path / "counts.json"
     key_name = f"id_ed25519_{user.replace('-', '_')}"
     with open(home / ".ssh" / "config", "a", encoding="utf-8") as fh:
-        fh.write("\n" + _counter_config("tsm-traffic-a", user, c.port, key_name, counts))
+        fh.write("\n" + traffic.counter_config("tsm-traffic-a", host="127.0.0.1", port=c.port,
+                                                user=user, identity=f"~/.ssh/{key_name}",
+                                                counts=counts))
     # upload pelo alias contado; download pelo alias normal (fora da contagem)
     cfg = pc_config(root, exe=mutagen_exe, binding="demo-pca",
                     workspace=f"tsm-traffic-a:{REMOTE_PROJECT}/workspaces/{dev}",
                     shared=f"{alias}:{REMOTE_PROJECT}/shared", rules=ProjectRules(),
                     ssh_path=ssh_dir, ssh_home=home)
-    rng = random.Random(20261126)
-    size = 50 * 1024 * 1024
-    big = work / "data" / "big.bin"
-    big.write_bytes(rng.randbytes(size))
 
     def tsm(*args: str) -> str:
         out, err = io.StringIO(), io.StringIO()
@@ -342,58 +291,14 @@ def test_differential_traffic(tmp_path, sshd, mutagen_exe, ssh_dir):
         tsm("up")
         tsm("flush", "--role", "upload")
         wait_until(lambda: counts.exists(), 60, 0.5, "contador ativo")
-        _stable_total(counts)
-        # repouso: keepalives (ServerAliveInterval=10) para descontar
-        t0, idle0 = time.monotonic(), _total(counts)
-        time.sleep(12)
-        idle_rate = (_total(counts) - idle0) / (time.monotonic() - t0)
-
-        def measure(action) -> int:
-            start_t = time.monotonic()
-            start = _stable_total(counts)
-            action()
-            tsm("flush", "--role", "upload")
-            end = _stable_total(counts)
-            return max(0, int(end - start - idle_rate * (time.monotonic() - start_t)))
-
-        def t1a():
-            with open(big, "r+b") as fh:
-                fh.seek(size // 2)
-                fh.write(rng.randbytes(16))
-
-        def t1b():
-            with open(big, "ab") as fh:
-                fh.write(rng.randbytes(1024 * 1024))
-
-        def t1c():
-            p = work / SPELLS
-            data = p.read_bytes()
-            old, new = (b"level = 8,", b"level = 7,") if b"level = 8," in data else (
-                b"level = 7,", b"level = 8,")
-            p.write_bytes(data.replace(old, new, 1))
-
-        def t1d():
-            big.write_bytes(rng.randbytes(size))
-
-        results: dict[str, list[int]] = {k: [] for k in ("T1a", "T1b", "T1c", "T1d")}
-        for _ in range(3):
-            results["T1a"].append(measure(t1a))
-            results["T1b"].append(measure(t1b))
-            results["T1c"].append(measure(t1c))
-        for _ in range(3):
-            results["T1d"].append(measure(t1d))
-            size = big.stat().st_size
-        summary = {
-            "file_bytes": size, "idle_bytes_per_s": round(idle_rate, 1),
-            "spells_bytes": (work / SPELLS).stat().st_size,
-            **{k: {"runs": v, "median": int(statistics.median(v))} for k, v in results.items()},
-        }
+        summary = traffic.measure_differential(work, counts,
+                                     lambda: tsm("flush", "--role", "upload") and None)
         out = Path(os.environ.get("TSM_TRAFFIC_OUT", tmp_path / "traffic.json"))
         out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
-        print("\nT1:", json.dumps(summary, indent=1))
-        # T1d é a linha de base (arquivo inteiro); T1a precisa ser muito menor
-        assert summary["T1d"]["median"] > size * 0.9
-        assert summary["T1a"]["median"] < summary["T1d"]["median"]
+        print("\ntráfego diferencial:", json.dumps(summary, indent=1))
+        # o arquivo inteiro novo é a linha de base; a edição no meio precisa ser muito menor
+        assert summary["rewrite"]["median"] > summary["file_bytes"] * 0.9
+        assert summary["middle_edit"]["median"] < summary["rewrite"]["median"]
     finally:
         tsm_out = io.StringIO()
         cli_run(["teardown", "--stop-daemon"], config=cfg, out=tsm_out, err=tsm_out)
