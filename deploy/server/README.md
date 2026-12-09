@@ -230,6 +230,48 @@ entradas do arquivo, e nada é gravado. No Git Bash do Windows, rodar com
 `MSYS_NO_PATHCONV=1` antes do `docker`: sem isso, o Git Bash troca os caminhos do contêiner
 (`/opt/…`, `/backup/…`) por caminhos do Windows e o `docker run` falha.
 
+## Exposição
+
+Antes de abrir as portas: um backup restaurado em outra máquina com os PCs reconectando
+(seção 10) e os controles conferidos pelo túnel. Depois, em ordem, conferindo cada passo:
+
+1. Portas no endereço externo, ainda fechadas na lista de segurança da Oracle:
+
+   ```bash
+   sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup --bind 0.0.0.0 --dry-run
+   sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup --bind 0.0.0.0
+   sudo systemctl restart tsm-server
+   ```
+
+   O `--dry-run` mostra só o `/etc/default/tsm-server` e o registro. `ss -lnt` passa a
+   mostrar `0.0.0.0:443` e `0.0.0.0:2222`; de fora, as duas portas continuam sem resposta.
+   A lista de segurança é a única barreira: o DNAT do Docker acontece antes da `INPUT` do
+   host, e o `REJECT` dela não vale para as portas publicadas.
+2. No console da Oracle, na lista de segurança da sub-rede da VM (a mesma da regra da 22),
+   duas regras de entrada com estado ("Stateless" desligado): origem `0.0.0.0/0`, TCP,
+   porta de origem vazia, porta de destino `443` numa e `2222` na outra. A regra da 22 não
+   muda.
+3. Endereço SSH dos dispositivos na config do Manager:
+
+   ```bash
+   sudo python3 -I deploy/server/tsm-host config --ssh-host <IPv4 público> --dry-run
+   sudo python3 -I deploy/server/tsm-host config --ssh-host <IPv4 público>
+   sudo systemctl restart tsm-server
+   sudo tsm-server-cli verify </dev/null
+   ```
+
+4. De fora: `/health` em `https://<IPv4 público>` com a CA (`curl --cacert ca.crt`; o
+   `curl.exe` do Windows recusa a CA privada por não conseguir checar a revogação, então
+   `--ssl-no-revoke` ou o `tsm doctor`), o banner SSH na 2222 e só 22, 443 e 2222
+   respondendo numa varredura TCP.
+5. Em cada PC: `tsm manager set-url https://<IPv4 público>` e `tsm up` (README do Client);
+   o `tsm doctor` mostra a URL nova e a porta SSH aberta com a chave de host conferida.
+
+Para desfazer: as duas regras removidas no console; `tsm-host config --ssh-host 127.0.0.1
+--ssh-port 2222`, `tsm-host install --keep-config --enable-backup --bind 127.0.0.1` e
+`systemctl restart tsm-server`; nos PCs, o túnel (seção 8) e `tsm manager set-url
+https://127.0.0.1:8443`.
+
 ## Firewall do host
 
 O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
