@@ -18,6 +18,7 @@ NO_CHANGE = "no_change"
 CONFLICT = "conflict"
 STALE_BASE = "stale_base"
 WORKSPACE_MISMATCH = "workspace_mismatch"
+WORKSPACE_UNREADABLE = "workspace_unreadable"
 RULES_MISMATCH = "rules_mismatch"
 REJECTED = "rejected"
 IDEMPOTENCY_MISMATCH = "idempotency_mismatch"
@@ -54,6 +55,7 @@ HTTP_STATUS = {
     CONFLICT: 409,
     STALE_BASE: 409,
     WORKSPACE_MISMATCH: 409,
+    WORKSPACE_UNREADABLE: 409,
     RULES_MISMATCH: 409,
     REJECTED: 422,
     IDEMPOTENCY_MISMATCH: 422,

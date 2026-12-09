@@ -409,7 +409,8 @@ def test_publish_with_diverging_tree_keeps_base(ready):
 
 
 @pytest.mark.parametrize("http, status", [
-    (200, P.NO_CHANGE), (409, P.CONFLICT), (409, P.RULES_MISMATCH), (409, P.STALE_BASE)])
+    (200, P.NO_CHANGE), (409, P.CONFLICT), (409, P.RULES_MISMATCH), (409, P.STALE_BASE),
+    (409, P.WORKSPACE_UNREADABLE)])
 def test_publish_final_refusals_clear_pending_without_moving_base(ready, http, status):
     ready.write(SPELLS, b"mana = 99\n")
     ready.http.on("POST", PUBLISH, http, {"status": status, "message": status})

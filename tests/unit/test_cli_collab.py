@@ -93,6 +93,16 @@ def test_publish_status_codes(env, status, code):
     assert call("publish", "--all")[0] == code
 
 
+def test_publish_unreadable_workspace_shows_the_way_out(env):
+    fake, call = env
+    fake.publish_result = PublishReport("workspace_unreadable", {
+        "message": "m", "paths": [{"path": "data/a.lua", "reason": "sem permissão"}]},
+        [])
+    code, _, err = call("publish", "--all")
+    assert code == EXIT_REFUSED
+    assert "data/a.lua: sem permissão" in err and "'tsm flush'" in err
+
+
 def test_publish_unavailable_mentions_resume(env):
     fake, call = env
     fake.raise_on["publish"] = ManagerUnavailable("caiu")

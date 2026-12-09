@@ -331,6 +331,7 @@ class ProjectService:
         workspace = self.bindings.workspace_path(self.layout, binding)
         try:
             mismatched: list[dict[str, str]] = []
+            unreadable: list[dict[str, str]] = []
             staged: dict[str, Path] = {}
             for i, c in enumerate(req.puts):
                 dest = stage / f"{i:06d}"
@@ -339,6 +340,12 @@ class ProjectService:
                                                  self.project.limits.max_file_bytes)
                 except FileNotFoundError:
                     mismatched.append({"path": c.path, "reason": "ausente no workspace"})
+                    continue
+                except PermissionError:
+                    # gravado fora da sessão de upload do tsm (sem o grupo ou os modos do
+                    # workspace): o Manager não lê e não pode corrigir o modo
+                    unreadable.append({"path": c.path,
+                                       "reason": "sem permissão de leitura no workspace"})
                     continue
                 except UnsafePathError as exc:
                     return Outcome(P.REJECTED, {"errors": [{"path": c.path,
@@ -350,6 +357,12 @@ class ProjectService:
                     mismatched.append({"path": c.path, "reason": "conteúdo difere do manifesto"})
                     continue
                 staged[c.path] = dest
+            if unreadable:
+                return Outcome(P.WORKSPACE_UNREADABLE, {
+                    "message": "o Manager não consegue ler estes arquivos no workspace; "
+                               "tire-os da pasta local, rode 'tsm flush', devolva-os e "
+                               "publique de novo",
+                    "paths": unreadable})
             if mismatched:
                 return Outcome(P.WORKSPACE_MISMATCH, {
                     "message": "o workspace não confere com o manifesto; repita a publicação",

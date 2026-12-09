@@ -147,6 +147,24 @@ def test_replay_and_mismatch_do_not_touch_git(env):
     assert "update_refs" not in env.kinds() and "put_result" not in env.kinds()
 
 
+def test_unreadable_workspace_file_is_refused_cleanly(env, monkeypatch):
+    change = env.write_workspace(SPELLS, b"mana = 5\n")
+    req = env.request([change])
+
+    def denied(root, rel, dest, max_bytes):
+        raise PermissionError(13, "Permission denied", str(root / rel))
+
+    monkeypatch.setattr(project_mod, "copy_from_workspace", denied)
+    out = env.svc.publish(DEV, env.binding, req)
+    assert out.status == P.WORKSPACE_UNREADABLE and out.http_status == 409
+    assert out.payload["paths"] == [{"path": SPELLS,
+                                     "reason": "sem permissão de leitura no workspace"}]
+    assert "'tsm flush'" in out.payload["message"]
+    assert "update_refs" not in env.kinds() and ("audit", "publish") in env.events
+    stored = env.store.get_result(req["idempotency_key"])["result"]
+    assert stored["status"] == P.WORKSPACE_UNREADABLE
+
+
 @pytest.mark.parametrize("case", ["rules", "stale", "mismatch", "no_change", "bad_key",
                                   "bad_body"])
 def test_outcomes_without_journal(env, case):

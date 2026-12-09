@@ -215,6 +215,30 @@ def test_nested_entries_get_the_workspace_group_and_stay_isolated(box, pcs):
     assert box.as_account(beto.account, f"ls {WORKSPACES}/{beto.account}/tree").returncode == 0
 
 
+def test_unreadable_workspace_file_is_refused_with_the_way_out(box, pcs, tmp_path):
+    """Arquivo do workspace que o Manager não lê (gravado fora da sessão de upload do
+    ``tsm``): a publicação é recusada com a ação, sem ``Traceback``; tirar o arquivo da pasta,
+    ``tsm flush`` e devolvê-lo recria o arquivo com o grupo e o modo do workspace."""
+    ana = pcs("ana", 2)
+    rel = "data/scripts/fechado.lua"
+    tree = f"{WORKSPACES}/{ana.account}/tree"
+    (ana.work / rel).write_bytes(b"return 'fechado'\n")
+    ana.tsm("flush", "--role", "upload")
+    assert box.as_account(ana.account, f"chmod 0600 {tree}/{rel}").returncode == 0
+    before = len(box.serve_log())
+    _, _, err = ana.tsm("publish", rel, "-m", "fechado", expect=EXIT_REFUSED)
+    assert "workspace_unreadable" in err and rel in err and "'tsm flush'" in err, err
+    log = box.serve_log()[before:]
+    assert "workspace_unreadable" in log and "Traceback" not in log, log
+    aside = tmp_path / "fechado.lua"
+    (ana.work / rel).replace(aside)
+    ana.tsm("flush", "--role", "upload")
+    aside.replace(ana.work / rel)
+    assert "publicado: r4" in ana.tsm("publish", rel, "-m", "fechado")[1]
+    assert stat_line(box, f"{tree}/{rel}") == f"{ana.account}:tsm-ws 640"
+    verify_ok(box)
+
+
 # ---------------------------------------------------------------- sudo e helper
 
 

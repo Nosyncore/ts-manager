@@ -379,6 +379,11 @@ def _print_publish(out: TextIO, err: TextIO, rep: PublishReport, as_json: bool) 
                 if rep.status == P.RULES_MISMATCH:
                     err.write("tsm: as regras do projeto mudaram; com o diretório do tsm, "
                               "atualize com 'tsm bind --project <projeto>'\n")
+                elif rep.status == P.WORKSPACE_UNREADABLE:
+                    err.write("tsm: esses arquivos chegaram ao servidor sem os modos da "
+                              "sessão de upload do tsm; para cada um: mova-o para fora da "
+                              "pasta, rode 'tsm flush', devolva-o e rode 'tsm publish' de "
+                              "novo\n")
             return EXIT_REFUSED
 
 
