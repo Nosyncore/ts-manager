@@ -8,22 +8,29 @@
   do Manager pelo ``tsm-server-cli`` do host.
 - ``RemotePc``: PC de teste nesta máquina, com a API por HTTPS e o SSH no host da URL da
   API (pelo túnel ou direto).
+- ``ApiClient``: requisições diretas à API por HTTPS com a CA do servidor, para os
+  dispositivos de ``tests.manager.identity_http.Device`` (casos de carga).
 """
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import shlex
+import ssl
 import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 from tests.integration_ssh.conftest import Container
 from tests.integration_ssh.device_box import BoxManager, BoxPc
+from tests.manager.identity_http import Response
 
 CONTAINER = "tsm-server"
 STATE = "/srv/tsm"
@@ -46,6 +53,68 @@ def expected_peer_ip(environ: Mapping[str, str]) -> str | None:
         return str(ipaddress.ip_address(raw.split()[0]))
     except ValueError:
         raise ValueError(f"TSM_REMOTE_SERVER_PEER_IP não é um endereço IP: {raw!r}") from None
+
+
+def load_enabled(environ: Mapping[str, str]) -> bool:
+    """``TSM_REMOTE_SERVER_LOAD``: ``1`` liga os casos de carga (tráfego diferencial e
+    concorrência); ausente, vazio ou ``0``, pulados."""
+    raw = (environ.get("TSM_REMOTE_SERVER_LOAD") or "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"TSM_REMOTE_SERVER_LOAD aceita só 0 ou 1: {raw!r}")
+
+
+def traffic_bytes(environ: Mapping[str, str]) -> int:
+    """``TSM_REMOTE_SERVER_TRAFFIC_MB``: tamanho do arquivo do tráfego diferencial, de 1 a
+    90 MiB (abaixo do limite de 100 MiB por arquivo com os acréscimos no fim do arquivo);
+    padrão 50, o mesmo do teste no contêiner."""
+    raw = (environ.get("TSM_REMOTE_SERVER_TRAFFIC_MB") or "").strip() or "50"
+    if not raw.isdigit() or not 1 <= int(raw) <= 90:
+        raise ValueError(f"TSM_REMOTE_SERVER_TRAFFIC_MB fora de 1-90: {raw!r}")
+    return int(raw) * 1024 * 1024
+
+
+class ApiClient:
+    """API do Manager por HTTPS, com a CA do servidor; mesma interface do ``Http`` dos
+    testes de identidade (``request``, ``get``, ``post``)."""
+
+    def __init__(self, api: str, ca: Path) -> None:
+        url = urlsplit(api)
+        if url.scheme != "https" or not url.hostname:
+            raise ValueError(f"URL da API precisa ser https://: {api!r}")
+        self.host = url.hostname
+        self.port = url.port or 443
+        self.ca = ca
+
+    def request(self, method: str, path: str, *, token: str | None = None,
+                body: Any = None) -> Response:
+        context = ssl.create_default_context(cafile=str(self.ca))
+        conn = http.client.HTTPSConnection(self.host, self.port, timeout=120,
+                                           context=context)
+        try:
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            data = json.dumps(body).encode() if body is not None else None
+            conn.request(method, path, body=data, headers=headers)
+            r = conn.getresponse()
+            raw = r.read()
+            try:
+                payload = json.loads(raw) if raw else None
+            except ValueError:
+                payload = raw.decode("utf-8", "replace")
+            return Response(r.status, {k.lower(): v for k, v in r.getheaders()}, payload)
+        finally:
+            conn.close()
+
+    def get(self, path: str, token: str | None = None) -> Response:
+        return self.request("GET", path, token=token)
+
+    def post(self, path: str, body: Any = None, token: str | None = None) -> Response:
+        return self.request("POST", path, token=token,
+                            body=body if body is not None else {})
 
 
 def allowed(argv: list[str]) -> bool:

@@ -31,6 +31,7 @@ class BindingSpec:
     shared: str | os.PathLike[str]
     rules: ProjectRules = field(default_factory=ProjectRules)
     project_id: str = "demo"
+    workspace_group: str | None = None  # como na /connection/config (workspace remoto)
 
 
 def _endpoint(raw: str | os.PathLike[str], base: Path) -> Endpoint:
@@ -58,7 +59,8 @@ def transport_config(base: Path, *, device_id: str, data_directory: str | os.Pat
                                ssh_path=_local(ssh_path, base), ssh_home=_local(ssh_home, base))
     built = [Binding(id=b.id, project_id=b.project_id, local=_endpoint(b.local, base),
                      cache=_endpoint(b.cache, base), workspace=_endpoint(b.workspace, base),
-                     shared=_endpoint(b.shared, base), rules=b.rules) for b in bindings]
+                     shared=_endpoint(b.shared, base), rules=b.rules,
+                     workspace_group=b.workspace_group) for b in bindings]
     check_own_dirs(settings, None, built)
     # ``path`` só orienta a busca do Mutagen fixado (``.tools`` acima de ``base``); não há
     # arquivo de config em disco.

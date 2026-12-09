@@ -32,13 +32,18 @@ rate limit e cabeçalhos de proxy; portas publicadas; revogação com as sessõe
 
 from __future__ import annotations
 
+import hashlib
 import http.client
+import io
 import json
 import os
 import re
+import shlex
 import ssl
 import subprocess
+import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -46,17 +51,26 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.integration.conftest import wait_until
+from tests.integration_ssh import traffic
 from tests.integration_ssh.conftest import SSH_DIR
 from tests.integration_ssh.device_box import GATE_MESSAGE, KEYS_DIR, reaches_gate
 from tests.remote.server_vm import (
     Admin,
+    ApiClient,
     RemoteBox,
     RemoteContainer,
     RemotePc,
     expected_peer_ip,
+    load_enabled,
+    traffic_bytes,
 )
-from tsm_client.adapters.mutagen import pins
+from tests.manager.identity_http import Device
+from tests.sshsig_signer import SigningDevice, keygen_path
+from tests.transport_config import BindingSpec, transport_config
+from tsm_client.adapters.mutagen import MutagenAdapter, SubprocessRunner, mutagen_env, pins
 from tsm_client.cli import EXIT_IDENTITY, EXIT_REFUSED
+from tsm_client.cli import run as cli_run
+from tsm_client.rules import ProjectRules
 from tsm_common.x509 import fingerprint, single_certificate
 from tsm_manager.config import default_openssl
 
@@ -65,6 +79,15 @@ pytestmark = [pytest.mark.remote, pytest.mark.timeout(3600)]
 PROJECT = os.environ.get("TSM_REMOTE_SERVER_PROJECT", "vm-check")
 BIND = os.environ.get("TSM_REMOTE_SERVER_BIND", "127.0.0.1")
 PEER_IP = expected_peer_ip(os.environ)
+LOAD = load_enabled(os.environ)
+TRAFFIC_BYTES = traffic_bytes(os.environ)
+BIG = "data/big.bin"
+CONCURRENT = 8
+EXTRA_READS = 3
+AUTH_PAUSE_S = 65  # balde de autenticação cheio de novo (20 por minuto por IP)
+PACE_S = 15  # 4 requisições de autenticação por dispositivo: 16 por minuto
+KEYGEN = keygen_path(SSH_DIR)
+load = pytest.mark.skipif(not LOAD, reason="carga só com TSM_REMOTE_SERVER_LOAD=1")
 SPELLS = "data/scripts/spells.lua"
 CAPABILITIES = {"cap_chown", "cap_dac_override", "cap_fowner", "cap_kill", "cap_setgid",
                 "cap_setuid", "cap_sys_chroot"}
@@ -114,7 +137,8 @@ def pcs(target, box, tmp_path_factory, mutagen_exe) -> Iterator[dict[str, Remote
     base = tmp_path_factory.mktemp("vm-pcs")
     pcs = {name: RemotePc(base / name, n, box, mutagen_exe=mutagen_exe, ssh_dir=SSH_DIR,
                           api=target["api"])
-           for name, n in (("admin", 1), ("ana", 2), ("pendente", 3), ("outro", 4))}
+           for name, n in (("admin", 1), ("ana", 2), ("pendente", 3), ("outro", 4),
+                           ("trafego", 5))}
     try:
         yield pcs
     finally:
@@ -445,3 +469,163 @@ def test_agent_pin_matches_the_image(box):
                                 "tsm-server"]).stdout.strip()
     assert re.fullmatch(r"[0-9a-f]{40}", revision), revision
     print(f"\nimagem do commit {revision}")
+
+
+# ---------------------------------------------------------------- carga (TSM_REMOTE_SERVER_LOAD=1)
+
+
+def _auth_pause() -> None:
+    """Espera o balde de autenticação do IP desta máquina encher de novo (20 por minuto)."""
+    time.sleep(AUTH_PAUSE_S)
+
+
+@load
+def test_differential_traffic_and_large_publication(target, box, pcs, mutagen_exe, tmp_path):
+    """Tráfego da sincronização diferencial até o servidor (os casos do contêiner) e a
+    publicação do arquivo grande pelo ``tsm``, com o ``pull`` em outro dispositivo."""
+    admin, pc = pcs["admin"], pcs["trafego"]
+    _auth_pause()
+    inv = admin.json("admin", "invite", "create", "--project", PROJECT)
+    world["codes"].append(inv["code"])
+    res = pc.json("enroll", "--manager", pc.url, "--invite", inv["code"], "--name", "Trafego",
+                  "--ca-file", str(target["ca"]))
+    admin.tsm("admin", "requests", "approve", res["device_id"], "--fingerprint",
+              res["fingerprint"])
+    bind(pc)
+    wait_until(pc.connected, 300, 2, "sessões do dispositivo de tráfego conectadas")
+    conn = json.loads(pc.home_dirs.connection_file(pc.binding_id).read_text("utf-8"))
+    alias = f"tsm-{pc.binding_id}"
+    pc.tsm("teardown")
+    counts = tmp_path / "counts.json"
+    with open(pc.home_dirs.ssh_config, "a", encoding="utf-8") as fh:
+        fh.write("\n" + traffic.counter_config(
+            "tsm-trafego", host=conn["ssh"]["host"], port=conn["ssh"]["port"],
+            user=conn["ssh"]["user"], identity="~/.ssh/id_ed25519", counts=counts,
+            host_key_alias=alias))
+    root = tmp_path / "t1"
+    # upload pelo alias contado; download pelo alias do vínculo (fora da contagem)
+    cfg = transport_config(
+        root, device_id="trafego", data_directory=root / "mutagen-data",
+        executable=mutagen_exe, ssh_path=SSH_DIR, ssh_home=pc.home_dirs.ssh_home,
+        bindings=[BindingSpec("vm-t1", pc.work, root / "cache",
+                              f"tsm-trafego:{conn['paths']['workspace']}",
+                              f"{alias}:{conn['paths']['shared']}",
+                              rules=ProjectRules.from_dict(conn["rules"]), project_id=PROJECT,
+                              workspace_group=conn["workspace_group"])])
+
+    def tsm(*args: str) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_run(list(args), config=cfg, out=out, err=err)
+        assert code == 0, out.getvalue() + err.getvalue()
+
+    adapter = MutagenAdapter(mutagen_exe, SubprocessRunner(mutagen_env(
+        root / "mutagen-data", ssh_path=SSH_DIR, ssh_home=pc.home_dirs.ssh_home)))
+    try:
+        tsm("up")
+        tsm("flush", "--role", "upload")
+        wait_until(counts.exists, 60, 0.5, "contador ativo")
+        summary = traffic.measure_differential(pc.work, counts, lambda: tsm("flush", "--role", "upload"),
+                                     size=TRAFFIC_BYTES)
+    finally:
+        cli_run(["teardown", "--stop-daemon"], config=cfg, out=io.StringIO(),
+                err=io.StringIO())
+        adapter.daemon_stop()
+    out = Path(os.environ.get("TSM_TRAFFIC_OUT") or tmp_path / "traffic.json")
+    out.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    print("\ntráfego diferencial no servidor:", json.dumps(summary, indent=1))
+    assert summary["rewrite"]["median"] > summary["file_bytes"] * 0.9
+    assert summary["middle_edit"]["median"] < summary["rewrite"]["median"]
+
+    pc.tsm("up")
+    wait_until(pc.connected, 300, 2, "sessões do dispositivo de tráfego de volta")
+    start = time.monotonic()
+    out_pub = pc.tsm("publish", BIG, SPELLS, "-m", "arquivo grande")[1]
+    publish_s = round(time.monotonic() - start, 1)
+    assert "publicado: r" in out_pub, out_pub
+    start = time.monotonic()
+    admin.tsm("pull", "--wait", "900")
+    pull_s = round(time.monotonic() - start, 1)
+    digest = hashlib.sha256((pc.work / BIG).read_bytes()).hexdigest()
+    assert hashlib.sha256((admin.work / BIG).read_bytes()).hexdigest() == digest
+    world["traffic"] = {**summary, "publish_s": publish_s, "pull_s": pull_s}
+    print(f"\npublicação de {summary['file_bytes']} bytes: {publish_s} s; pull: {pull_s} s")
+
+
+@load
+def test_concurrent_logins_and_publications(target, box, pcs, tmp_path):
+    """Logins, publicações e acessos simultâneos de dispositivos distintos, dentro do rate
+    limit por IP: 8 logins (16 requisições de autenticação), 8 publicações e 24 ``GET /me``."""
+    admin = pcs["admin"]
+    client = ApiClient(target["api"], target["ca"])
+    _auth_pause()
+    devices: list[tuple[Device, dict]] = []
+    for i in range(CONCURRENT):
+        started = time.monotonic()
+        inv = admin.json("admin", "invite", "create", "--project", PROJECT)
+        world["codes"].append(inv["code"])
+        dev = Device(client, SigningDevice(KEYGEN, tmp_path / f"carga{i}"), f"carga{i}")
+        r = dev.register(inv["code"], display_name=f"Carga {i}")
+        assert r.status == 201, r
+        admin.tsm("admin", "requests", "approve", dev.device_id, "--fingerprint",
+                  dev.fingerprint)
+        assert dev.login().status == 200
+        conn = dev.get(f"/connection/config?project={PROJECT}").body
+        devices.append((dev, conn))
+        time.sleep(max(0.0, PACE_S - (time.monotonic() - started)))
+    head = devices[0][0].get(f"/projects/{PROJECT}").body["head"]
+    bodies = []
+    for i, (_, conn) in enumerate(devices):
+        rel = f"data/conc/carga{i}.lua"
+        data = f"valor_{i} = {i}"  # sem quebra de linha: o texto vai pelo argv do printf
+        tree = conn["paths"]["workspace"]
+        box.c.sh(f"mkdir -p {tree}/data/conc && printf %s {shlex.quote(data)} > {tree}/{rel}",
+                 user=conn["ssh"]["user"])
+        raw = data.encode()
+        bodies.append({"idempotency_key": str(uuid.uuid4()), "base": {"commit": head["commit"]},
+                       "rules_digest": conn["rules_digest"],
+                       "changes": [{"path": rel, "op": "put", "size": len(raw),
+                                    "sha256": hashlib.sha256(raw).hexdigest()}]})
+    _auth_pause()
+    since = box.host_now()
+    barrier = threading.Barrier(CONCURRENT)
+    results: list[dict] = [{} for _ in devices]
+
+    def work(i: int) -> None:
+        dev, conn = devices[i]
+        res = results[i]
+        try:
+            barrier.wait(60)
+            t0 = time.perf_counter()
+            res["login"] = dev.login().status
+            res["latency"] = time.perf_counter() - t0
+            pub = dev.post(f"/projects/{PROJECT}/bindings/{conn['binding_id']}/publish",
+                           bodies[i])
+            res["publish"] = (pub.status, (pub.body or {}).get("status"))
+            res["me"] = [dev.get("/me").status for _ in range(EXTRA_READS)]
+        except Exception as exc:  # noqa: BLE001 - registrado e conferido depois da rajada
+            res["error"] = repr(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(CONCURRENT)]
+    t0 = time.perf_counter()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(300)
+    total = time.perf_counter() - t0
+
+    assert not [r["error"] for r in results if "error" in r], results
+    assert [r["login"] for r in results] == [200] * CONCURRENT, results
+    assert [r["publish"] for r in results] == [(200, "published")] * CONCURRENT, results
+    assert all(r["me"] == [200] * EXTRA_READS for r in results), results
+    revs = devices[0][0].get(f"/projects/{PROJECT}/revisions?limit=50").body["revisions"]
+    new = sorted(r["revision"] for r in revs if r["revision"] > head["revision"])
+    assert new == list(range(head["revision"] + 1, head["revision"] + 1 + CONCURRENT)), new
+    journal = box.journal(since)
+    assert "database is locked" not in journal and "Traceback" not in journal, journal[-4000:]
+    assert " status=429 " not in journal and " status=5" not in journal, journal[-4000:]
+    assert "verify: ok" in box.cli("verify").stdout
+    slowest = max(r["latency"] for r in results)
+    world["concurrency"] = {"total_s": round(total, 2), "slowest_login_s": round(slowest, 2)}
+    print(f"\nconcorrência: {CONCURRENT} logins, {CONCURRENT} publicações e "
+          f"{CONCURRENT * EXTRA_READS} GET /me em {total:.2f} s; login mais lento "
+          f"{slowest:.2f} s")
