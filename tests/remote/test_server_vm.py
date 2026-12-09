@@ -1,14 +1,17 @@
-"""Servidor instalado num host real (``-m remote``): controles verificados pelo túnel.
+"""Servidor instalado num host real (``-m remote``): controles verificados pelo túnel ou
+direto pelo endereço público.
 
-O host roda o contêiner ``tsm-server`` pela unit do systemd, com as portas só no loopback
-dele; esta máquina chega à API e ao sshd dos dispositivos por um túnel SSH aberto antes
-(``ssh -N -L 127.0.0.1:8443:127.0.0.1:443 -L 127.0.0.1:2222:127.0.0.1:2222 <alias>``). O
-projeto de teste já existe (``tsm-server-cli init-project``) e a config do Manager aponta o
-SSH para o túnel (``ssh.host`` 127.0.0.1).
+O host roda o contêiner ``tsm-server`` pela unit do systemd. Com as portas só no loopback
+dele, esta máquina chega à API e ao sshd dos dispositivos por um túnel SSH aberto antes
+(``ssh -N -L 127.0.0.1:8443:127.0.0.1:443 -L 127.0.0.1:2222:127.0.0.1:2222 <alias>``) e a
+config do Manager aponta o SSH para o túnel (``ssh.host`` 127.0.0.1); com as portas no
+endereço externo, a API e o SSH são acessados direto e o ``ssh.host`` é o host da URL da
+API. O SSH direto da suíte usa sempre o host da URL da API. O projeto de teste já existe
+(``tsm-server-cli init-project``).
 
 Ativação (sem estas variáveis a suíte é pulada):
-  TSM_REMOTE_SERVER_API       URL da API pelo túnel (ex.: https://127.0.0.1:8443)
-  TSM_REMOTE_SERVER_SSH_PORT  porta local do túnel até o sshd dos dispositivos
+  TSM_REMOTE_SERVER_API       URL da API (ex.: https://127.0.0.1:8443 pelo túnel)
+  TSM_REMOTE_SERVER_SSH_PORT  porta do sshd dos dispositivos (a local, pelo túnel)
   TSM_REMOTE_SERVER_CA        ca.crt copiado do host
   TSM_REMOTE_ADMIN_ALIAS      alias de administração (VM), ou
   TSM_REMOTE_ADMIN_DOCKER     contêiner do host (ensaio local)
@@ -99,7 +102,9 @@ def box(target) -> RemoteBox:
     probe = RemoteContainer("tsm-server", "", target["port"], [], admin=admin)
     keys = [k for k in probe.sh("cat /srv/ts/ssh/ssh_host_*_key.pub").stdout.splitlines()
             if k.strip()]
-    return RemoteBox(RemoteContainer("tsm-server", "", target["port"], keys, admin=admin))
+    host = urlsplit(target["api"]).hostname
+    return RemoteBox(RemoteContainer("tsm-server", "", target["port"], keys, ssh_host=host,
+                                     admin=admin))
 
 
 @pytest.fixture(scope="module")
@@ -157,7 +162,7 @@ def test_https_only_with_the_private_ca(target):
     old.maximum_version = ssl.TLSVersion.TLSv1_1
     with pytest.raises(ssl.SSLError):
         https(target, context=old)
-    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+    conn = http.client.HTTPConnection(url.hostname, url.port or 443, timeout=30)
     try:
         conn.request("GET", "/health")
         status = conn.getresponse().status
@@ -205,7 +210,7 @@ def test_enroll_bind_publish_and_pull(target, box, pcs):
     assert (admin.work / NESTED_AFTER / "depois.txt").read_text("utf-8") == "depois\n"
     report = admin.tsm("doctor", expect=None)[1]
     assert "ok  health: ok" in report and "ok  tls: " in report, report
-    print(f"\nbind de dois dispositivos pelo túnel: {world['bind_s']} s")
+    print(f"\nbind de dois dispositivos: {world['bind_s']} s")
 
 
 def test_tree_entries_on_ext4_belong_to_the_workspace_group(box, pcs):
@@ -268,11 +273,14 @@ def test_sftp_subsystem_is_absent(box, pcs, tmp_path):
     ana = pcs["ana"]
     batch = tmp_path / "batch.txt"
     batch.write_text("ls\n", encoding="utf-8")
+    since = box.now()
     r = subprocess.run([ana.tool("sftp"), *ana.direct_options(), "-P", str(box.c.port), "-b",
-                        str(batch), f"{ana.account}@127.0.0.1"], env=ana.ssh_env(),
+                        str(batch), f"{ana.account}@{box.c.ssh_host}"], env=ana.ssh_env(),
                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                        errors="replace", timeout=90, check=False)
     assert r.returncode != 0, r.stdout
+    log = box.sshd_log(since)
+    assert f"subsystem request for sftp by user {ana.account} failed" in log, r.stderr
 
 
 def test_pending_device_has_no_ssh(target, box, pcs):
@@ -284,8 +292,11 @@ def test_pending_device_has_no_ssh(target, box, pcs):
     assert box.device(res["device_id"])["ssh_account"] is None
     from tests.integration_ssh.device_box import account_of
 
-    r = pending.ssh_as(account_of(res["device_id"]), "true")
+    account = account_of(res["device_id"])
+    since = box.now()
+    r = pending.ssh_as(account, "true")
     assert r.returncode == 255 and GATE_MESSAGE not in r.stderr
+    assert f"Invalid user {account}" in box.sshd_log(since), r.stderr
 
 
 # ---------------------------------------------------------------- contêiner e host

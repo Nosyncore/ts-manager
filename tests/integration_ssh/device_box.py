@@ -254,7 +254,8 @@ class BoxPc(Pc):
         """Opções de ``ssh``/``scp``/``sftp`` com a chave do dispositivo, sem a config do
         ``bind`` (que anula encaminhamentos e TTY)."""
         known = self.root / "box_known_hosts"
-        known.write_text("".join(f"[127.0.0.1]:{self.box.c.port} {' '.join(k.split()[:2])}\n"
+        known.write_text("".join(f"[{self.box.c.ssh_host}]:{self.box.c.port} "
+                                 f"{' '.join(k.split()[:2])}\n"
                                  for k in self.box.c.host_keys), encoding="utf-8")
         return ["-F", "none", "-i", str(self.home_dirs.key_path), "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -266,7 +267,7 @@ class BoxPc(Pc):
         """``ssh`` com a chave do dispositivo para uma conta qualquer (sem vínculo)."""
         return subprocess.run(
             [self.tool("ssh"), *self.direct_options(), *options, "-p", str(self.box.c.port),
-             f"{account}@127.0.0.1", *command],
+             f"{account}@{self.box.c.ssh_host}", *command],
             env=self.ssh_env(), stdin=subprocess.DEVNULL, capture_output=True,
             encoding="utf-8", errors="replace", timeout=timeout, check=False)
 

@@ -1,4 +1,4 @@
-"""Servidor instalado num host (VM ou ensaio local), visto pelos PCs só pelo túnel.
+"""Servidor instalado num host (VM ou ensaio local), visto pelos PCs pelo túnel ou direto.
 
 - ``Admin``: canal de administração do host com uma lista fechada de comandos, cada um
   registrado num arquivo local. Na VM, ``ssh <alias> sudo -n …`` (com ``UpdateHostKeys=no``:
@@ -6,7 +6,8 @@
 - ``RemoteContainer``/``RemoteBox``: o contêiner ``tsm-server`` pelo canal de administração,
   com a mesma interface que as suítes ``ssh`` usam (``sh``, ``cli``, ``rows``, logs), e a CLI
   do Manager pelo ``tsm-server-cli`` do host.
-- ``RemotePc``: PC de teste nesta máquina, com a API por HTTPS e o SSH pelo túnel.
+- ``RemotePc``: PC de teste nesta máquina, com a API por HTTPS e o SSH no host da URL da
+  API (pelo túnel ou direto).
 """
 
 from __future__ import annotations

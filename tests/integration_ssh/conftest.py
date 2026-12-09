@@ -77,6 +77,7 @@ class Container:
     volume: str
     port: int
     host_keys: list[str]
+    ssh_host: str = "127.0.0.1"  # endereço do sshd para os PCs (o ``ssh.host`` da config)
 
     def sh(self, script: str, *, user: str = "root", input: str | None = None,
            check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess[str]:
