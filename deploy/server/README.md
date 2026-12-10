@@ -230,6 +230,71 @@ entradas do arquivo, e nada é gravado. No Git Bash do Windows, rodar com
 `MSYS_NO_PATHCONV=1` antes do `docker`: sem isso, o Git Bash troca os caminhos do contêiner
 (`/opt/…`, `/backup/…`) por caminhos do Windows e o `docker run` falha.
 
+## Restauração no host
+
+Leva o servidor para uma VM nova, ou reconstrói o mesmo host, a partir de um backup copiado
+para o PC (seção 10) e da cópia da chave da CA (seção 6). O `server_id`, o certificado, a CA
+e a chave de host SSH voltam iguais: os PCs continuam cadastrados.
+
+1. **No mesmo host**, antes de tudo, o backup e o `.sha256` vão para `/var/tmp` (o
+   `--remove-state` apaga também `/srv/tsm/backups`), a cópia da chave da CA com o operador
+   é conferida (seção 6), e o servidor é removido:
+
+   ```bash
+   sudo cp -p /srv/tsm/backups/<arquivo>.tar /srv/tsm/backups/<arquivo>.tar.sha256 /var/tmp/
+   sudo systemctl stop tsm-server
+   sudo python3 -I deploy/server/tsm-host uninstall host --remove-state --confirm /srv/tsm
+   ```
+
+   **Numa VM nova**, seções 1 a 3 (`check`, arquivo do commit e Docker).
+2. Host e imagem (seções 4 e 5), com um commit da mesma versão do backup ou mais novo e as
+   opções do servidor anterior. Os valores de `--ssh-host` e `--project` são substituídos
+   pela config do backup. Sem `tls init` e sem subir o serviço.
+3. Numa VM nova, backup copiado do PC para fora de `/srv/tsm` e conferido (no mesmo host, já
+   está em `/var/tmp` desde o passo 1):
+
+   ```bash
+   scp -o UpdateHostKeys=no <arquivo>.tar <arquivo>.tar.sha256 ts-dev:/var/tmp/
+   ssh -o UpdateHostKeys=no ts-dev 'cd /var/tmp && sha256sum -c <arquivo>.tar.sha256'
+   ```
+
+4. A config criada pelo `install` dá lugar à do backup, e a restauração exige `/srv/tsm`
+   vazio:
+
+   ```bash
+   sudo rm /srv/tsm/etc/manager.json && sudo rmdir /srv/tsm/etc
+   sudo tsm-server-cli restore /var/tmp/<arquivo>.tar --check
+   sudo tsm-server-cli restore /var/tmp/<arquivo>.tar
+   ```
+
+   A saída mostra o `server_id` do backup, o esquema e as migrations que a subida aplica.
+5. Chave da CA de volta, da cópia do operador:
+
+   ```bash
+   ssh -o UpdateHostKeys=no ts-dev 'sudo install -d -m 700 -o root -g root /srv/tsm/tls/ca && sudo tee /srv/tsm/tls/ca/ca.key >/dev/null && sudo chmod 600 /srv/tsm/tls/ca/ca.key' < ca.key
+   ```
+
+6. Com outro IPv4 público: `tls renew` e `tsm-host config --ssh-host` (seção "Troca do
+   IPv4").
+7. Backup diário e subida:
+
+   ```bash
+   sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup --bind <endereço em uso>
+   sudo systemctl reset-failed tsm-server
+   sudo systemctl start tsm-server
+   sudo tsm-server-cli verify </dev/null
+   sudo tsm-server-cli tls status
+   ```
+
+8. Numa VM nova, as regras de entrada da 443 e da 2222 (seção "Exposição", passo 2) e, de
+   fora, `/health` com a CA.
+9. Nos PCs: com outro IPv4, `tsm manager set-url`; depois, `tsm up`. Os `workspaces/` não
+   entram no backup: o `tsm` refaz o upload a partir da pasta local na primeira publicação.
+   Com um backup anterior à última publicação, `tsm pull --accept-older` e `tsm publish`
+   (README do Client, "Depois de uma restauração do Manager").
+
+Os arquivos em `/var/tmp` (backup, `.sha256`) são apagados no fim.
+
 ## Exposição
 
 Antes de abrir as portas: um backup restaurado em outra máquina com os PCs reconectando
@@ -293,6 +358,90 @@ O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
 - depois de um reload, `sudo systemctl restart docker` é seguro nos dois casos e
   necessário no primeiro.
 
+## Atualização do servidor
+
+Para levar um commit novo ao servidor, com o estado preservado:
+
+1. `check` antes (seção 1) e um backup manual copiado para o PC (seção 10):
+   `sudo systemctl start tsm-backup.service`.
+2. Arquivo do commit novo copiado e extraído em `/var/tmp/tsm-<commit>` (seção 2). Os
+   comandos seguintes rodam a partir dele.
+3. Imagem nova (seção 5):
+
+   ```bash
+   sudo python3 -I deploy/server/tsm-host image /var/tmp/tsm-<commit>.tar --sha256 <hash> --dry-run
+   sudo python3 -I deploy/server/tsm-host image /var/tmp/tsm-<commit>.tar --sha256 <hash>
+   ```
+
+4. Se o commit muda o `tsm-host`, as units, o `tsm-server-cli` ou as capacidades do
+   contêiner, reinstalar o host com as **mesmas opções em uso** (depois da exposição,
+   `--enable-backup --bind 0.0.0.0`; sem `--bind`, as portas voltam para `127.0.0.1`):
+
+   ```bash
+   sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup --bind 0.0.0.0 --replace-units --dry-run
+   sudo python3 -I deploy/server/tsm-host install --keep-config --enable-backup --bind 0.0.0.0 --replace-units
+   ```
+
+   O `--dry-run` lista os arquivos que mudam; sem nenhum, o passo não é necessário.
+5. Reinício e conferência:
+
+   ```bash
+   sudo systemctl restart tsm-server
+   sudo docker inspect -f '{{.Config.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}' tsm-server
+   sudo tsm-server-cli verify </dev/null
+   ```
+
+   De fora, `/health` com a CA e o `tsm doctor` num PC. O `server_id` não muda, e os PCs
+   continuam cadastrados; as sessões do Mutagen voltam sozinhas.
+6. `check` depois, comparado com o de antes: mudam a imagem, o `/etc/default/tsm-server`,
+   o contêiner e os `pid` do `docker-proxy`.
+
+Na subida, o entrypoint roda o `migrate`. Antes de alterar um banco existente, ele guarda uma
+cópia em `/srv/tsm/manager/backups/manager-v<versão anterior>-<data>.db`; uma migration
+que falha não deixa nada no banco e o contêiner não sobe (`journalctl -u tsm-server`).
+
+**Voltar para a versão anterior:**
+
+- Imagem nova sem migration: `sudo python3 -I deploy/server/tsm-host image
+  --use-previous` e `sudo systemctl restart tsm-server`.
+- Migration aplicada: a imagem anterior recusa o banco mais novo ("não há downgrade").
+  Sem publicações depois da atualização, com o serviço parado: devolver a cópia guardada
+  pelo `migrate` (`sudo cp -p /srv/tsm/manager/backups/manager-v<versão>-<data>.db
+  /srv/tsm/manager/manager.db`, apagando `manager.db-wal` e `manager.db-shm` se existirem),
+  `image --use-previous`, `start` e `verify`. Com publicações depois da atualização, a cópia
+  do banco não conhece as revisões novas dos projetos: a volta é pela restauração do backup
+  do passo 1 (seção "Restauração no host"), e nos PCs `tsm pull --accept-older` e `tsm publish` (README do Client, "Depois
+  de uma restauração do Manager").
+- Units e `tsm-server-cli`: `install --keep-config --replace-units` (com as opções em uso)
+  a partir da cópia extraída do commit anterior, que fica em `/var/tmp` até a limpeza.
+
+## Atualização do sistema
+
+- **Ubuntu:** kernel e pacotes pelas atualizações automáticas, sem reinício automático. O
+  `check` mostra o "reinício pendente"; o reinício é planejado (seção "Reinícios").
+- **Docker:** fora das atualizações automáticas (`apt-mark hold`) e nas versões fixadas no
+  `tsm-host`. O `tsm-host docker` só instala essas versões e recusa outra: trocar a versão
+  do Docker é uma mudança própria do `tsm-host`, com teste antes.
+
+## Atualização do Client
+
+Pacote novo entregue aos PCs com o SHA-256 por outro canal; em cada PC, o `install.ps1` do
+pacote novo por cima da instalação (README do Client, "Reinstalar ou atualizar"). O
+diretório do `tsm` (identidade, chave e vínculos) é preservado; as sessões voltam com
+`tsm up`.
+
+## Rollback por etapa
+
+| Etapa | Como desfazer |
+|---|---|
+| Imagem | `tsm-host image --use-previous` e `systemctl restart tsm-server`; com migration aplicada, também a cópia do banco (seção "Atualização do servidor") |
+| Units, `tsm-server-cli`, capacidades | `tsm-host install --keep-config --replace-units` com as opções em uso, a partir do commit anterior |
+| Exposição | regras removidas no console, `tsm-host config --ssh-host 127.0.0.1` e `install --keep-config --enable-backup --bind 127.0.0.1` (seção "Exposição") |
+| Endereço SSH ou IPv4 | `tsm-host config` com o valor anterior (a saída de cada `config` mostra o comando que desfaz) e `tls renew` com os IPs anteriores |
+| Estado | `tsm-host reset-state --confirm /srv/tsm --from /var/lib/tsm-host/reset-<data>` com o serviço parado (seção "Zerar o estado"); estado perdido ou VM nova: seção "Restauração no host" |
+| Client | `install.ps1` do pacote anterior; o diretório do `tsm` é o mesmo |
+| Tudo | seção "Desfazer tudo" |
+
 ## Reinícios
 
 - Um reinício do `dockerd` (atualização do Docker, `systemctl restart docker`) encerra o
@@ -303,8 +452,8 @@ O Docker cria as próprias cadeias (`DOCKER*`) no `iptables`. Com o
   VM. O `check` mostra, na seção do sistema, o "kernel do próximo boot" e se há "reinício
   pendente" (com os pacotes que pedem o reinício).
 - No reboot (`sudo systemctl reboot`), o `tsm-server` volta sozinho, depois do Docker (a
-  unit depende dele); o `check` seguinte mostra as cadeias do Docker no firewall. O
-  serviço fica fora do ar por cerca de 20 a 30 s; nos PCs, o Mutagen retoma as sessões
+  unit depende dele); o `check` seguinte mostra as cadeias do Docker no firewall. Medido
+  na VM: SSH de administração de volta em 22 s e `/health` de fora em 32 s; nos PCs, o Mutagen retoma as sessões
   sozinho com o daemon de pé, ou com `tsm up` depois de o PC também ter sido desligado.
 - O limite da unit (cinco partidas em 300 s) conta também os `start` e `restart` manuais.
   Depois de várias trocas seguidas (`config`, `reset-state`, imagem), um `restart` pode
