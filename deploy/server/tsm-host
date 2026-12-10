@@ -17,10 +17,13 @@ Uso:
         imagem tsm-server:<versão>-<commit> a partir de um git archive do commit
     tsm-host image --use-previous [--dry-run]
         volta para a imagem anterior (troca TSM_IMAGE e TSM_PREVIOUS_IMAGE)
-    tsm-host config --ssh-host H [--ssh-port N] [--dry-run]
-        troca só ssh.host e ssh.port na config do Manager (dono, modo e o resto da config
-        mantidos; o valor anterior fica no registro); vale no próximo
-        systemctl restart tsm-server
+    tsm-host config [--ssh-host H [--ssh-port N]] [--project P [--allow A …] [--ignore I …]]
+                    [--dry-run]
+        troca ssh.host e ssh.port, ou a lista de projetos (um projeto, com as regras), na
+        config do Manager (dono, modo e o resto da config mantidos; o valor anterior fica
+        no registro); vale no próximo systemctl restart tsm-server. A troca de projetos
+        exige o serviço parado e recusa projeto removido com estado em
+        /srv/tsm/projects (rodar antes o reset-state)
     tsm-host reset-state --confirm /srv/tsm [--from <diretório>] [--dry-run]
         com o serviço parado, move manager/ e projects/ (banco e projetos) para
         /var/lib/tsm-host/reset-<data>/, mantendo etc/, tls/, ssh/ e backups/; a subida
@@ -69,6 +72,9 @@ MANAGER_GID = 19000
 FIXED_IDS = (19000, 19001, 19002, 19003)
 DEFAULT_UID_RANGE = (20000, 29999)
 PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+# regras de um projeto, as mesmas do Manager (tsm_common.rules)
+ALLOW_RE = re.compile(r"[A-Za-z0-9._-]+/?")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 ENV_FILE = "/etc/default/tsm-server"
 UNIT_DIR = "/etc/systemd/system"
 UNITS = ("tsm-server.service", "tsm-backup.service", "tsm-backup.timer")
@@ -1185,12 +1191,88 @@ def _installed_entry(host) -> tuple[dict, dict]:
     return record, entry
 
 
+def rule_problem(kind: str, value: str) -> str | None:
+    """Mesmas regras do Manager para ``rules.allow`` e ``rules.ignore`` (uma regra inválida
+    impediria a subida do serviço)."""
+    if kind == "allow":
+        if not ALLOW_RE.fullmatch(value) or value.strip("./") == "":
+            return "use um nome de primeiro nível, como 'data/' ou 'ts-project.json'"
+        return None
+    if not value.strip() or value != value.strip():
+        return "padrão vazio ou com espaço nas pontas"
+    if CONTROL_RE.search(value):
+        return "padrão com caractere de controle"
+    for bad in ("\\", ",", '"'):
+        if bad in value:
+            return f"padrão com caractere não suportado {bad!r}"
+    body = value.removeprefix("!")
+    if body in ("", "/"):
+        return "padrão sem conteúdo"
+    if re.match(r"^/?[A-Za-z]:", body):
+        return "padrão parece caminho Windows"
+    if ".." in body.split("/"):
+        return "padrão com '..'"
+    return None
+
+
+def project_entry(project: str, allow: list[str], ignore: list[str]) -> dict:
+    entry: dict = {"id": project}
+    if allow or ignore:
+        entry["rules"] = {"allow": list(allow), "ignore": list(ignore)}
+    return entry
+
+
+def describe_projects(projects) -> str:
+    if not isinstance(projects, list) or not projects:
+        return "(nenhum)"
+    parts = []
+    for p in projects:
+        rules = p.get("rules") or {} if isinstance(p, dict) else {}
+        extra = "; ".join(f"{k}: {', '.join(rules[k])}" for k in ("allow", "ignore")
+                          if rules.get(k))
+        pid = p.get("id") if isinstance(p, dict) else p
+        parts.append(f"{pid}" + (f" ({extra})" if extra else ""))
+    return ", ".join(parts)
+
+
+def project_undo_args(projects) -> list[str] | None:
+    """Argumentos do ``config`` que devolvem a lista anterior (só com um projeto)."""
+    if not isinstance(projects, list) or len(projects) != 1 or not isinstance(projects[0],
+                                                                               dict):
+        return None
+    p = projects[0]
+    if set(p) - {"id", "rules"} or not isinstance(p.get("id"), str):
+        return None
+    rules = p.get("rules") or {}
+    if not isinstance(rules, dict) or set(rules) - {"allow", "ignore"}:
+        return None
+    args = ["--project", p["id"]]
+    for kind in ("allow", "ignore"):
+        for value in rules.get(kind) or []:
+            args += [f"--{kind}", value]
+    return args
+
+
 def host_config(host, args) -> int:
     require_root(host)
-    if not valid_ssh_host(args.ssh_host):
+    if args.ssh_host is None and args.project is None:
+        raise UsageError("informe --ssh-host ou --project")
+    if args.ssh_host is not None and not valid_ssh_host(args.ssh_host):
         raise UsageError(f"--ssh-host precisa ser um IP ou nome DNS: {args.ssh_host!r}")
+    if args.ssh_port is not None and args.ssh_host is None:
+        raise UsageError("--ssh-port acompanha --ssh-host")
     if args.ssh_port is not None and not 1 <= args.ssh_port <= 65535:
         raise UsageError("--ssh-port fora de 1-65535")
+    if (args.allow or args.ignore) and args.project is None:
+        raise UsageError("--allow e --ignore acompanham --project")
+    if args.project is not None:
+        if not PROJECT_RE.fullmatch(args.project):
+            raise UsageError(f"projeto inválido: {args.project!r}")
+        for kind, values in (("allow", args.allow), ("ignore", args.ignore)):
+            for value in values:
+                problem = rule_problem(kind, value)
+                if problem:
+                    raise UsageError(f"--{kind} {value!r}: {problem}")
     record, entry = _installed_entry(host)
     data = host.read(CONFIG)
     if data is None:
@@ -1203,20 +1285,58 @@ def host_config(host, args) -> int:
     ssh = config.get("ssh") if isinstance(config, dict) else None
     if not isinstance(ssh, dict) or not isinstance(ssh.get("host"), str):
         raise Refused(f"{CONFIG} sem ssh.host")
-    old_host, old_port = ssh["host"], ssh.get("port", 22)
-    port = old_port if args.ssh_port is None else args.ssh_port
-    if (old_host, old_port) == (args.ssh_host, port):
-        host.say(f"ssh.host e ssh.port já são {old_host} e {old_port}; nada a fazer")
+    notes: list[str] = []
+    undo: list[str] = []
+    if args.ssh_host is not None:
+        old_host, old_port = ssh["host"], ssh.get("port", 22)
+        port = old_port if args.ssh_port is None else args.ssh_port
+        if (old_host, old_port) == (args.ssh_host, port):
+            host.say(f"ssh.host e ssh.port já são {old_host} e {old_port}")
+        else:
+            ssh["host"], ssh["port"] = args.ssh_host, port
+            entry["ssh_previous"] = {"host": old_host, "port": old_port}
+            notes.append(f"ssh.host: {old_host} → {args.ssh_host}"
+                         + (f"; ssh.port: {old_port} → {port}" if port != old_port else ""))
+            undo += ["--ssh-host", old_host, "--ssh-port", str(old_port)]
+    projects_undo: list[str] | None = []
+    new_project = None
+    if args.project is not None:
+        old_projects = config.get("projects")
+        new_projects = [project_entry(args.project, args.allow, args.ignore)]
+        if old_projects == new_projects:
+            host.say(f"projetos já são {describe_projects(old_projects)}")
+        else:
+            if _service_active(host):
+                raise Refused(f"{SERVICE} ativo; pare o serviço antes de trocar os projetos")
+            old_ids = [p.get("id") for p in old_projects or [] if isinstance(p, dict)]
+            for pid in old_ids:
+                if pid != args.project and isinstance(pid, str) and \
+                        host.lstat(f"{STATE}/projects/{pid}") is not None:
+                    raise Refused(f"{STATE}/projects/{pid} existe: o projeto {pid} tem estado; "
+                                  "rode antes 'tsm-host reset-state'")
+            config["projects"] = new_projects
+            entry["projects_previous"] = old_projects
+            notes.append(f"projetos: {describe_projects(old_projects)} → "
+                         f"{describe_projects(new_projects)}")
+            projects_undo = project_undo_args(old_projects)
+            undo += projects_undo or []
+            new_project = args.project
+    if not notes:
+        host.say("nada a fazer")
         return EXIT_OK
-    ssh["host"], ssh["port"] = args.ssh_host, port
     host.write(CONFIG, (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
                mode=0o640, gid=MANAGER_GID)
-    entry["ssh_previous"] = {"host": old_host, "port": old_port}
     save_record(host, record)
-    host.say(f"ssh.host: {old_host} → {args.ssh_host}"
-             + (f"; ssh.port: {old_port} → {port}" if port != old_port else ""))
-    host.say("vale depois de: systemctl restart tsm-server; desfazer: tsm-host config "
-             f"--ssh-host {old_host} --ssh-port {old_port}")
+    for note in notes:
+        host.say(note)
+    when = ("vale na próxima subida do tsm-server" if new_project
+            else "vale depois de: systemctl restart tsm-server")
+    host.say(f"{when}; desfazer: tsm-host config " + shlex.join(undo) if undo else when)
+    if projects_undo is None:
+        host.say(f"lista anterior de projetos em {RECORD} (host.projects_previous)")
+    if new_project:
+        host.say(f"depois da subida: tsm-server-cli init-project --project {new_project} "
+                 "--from <diretório do host com a revisão inicial>")
     return EXIT_OK
 
 
@@ -1437,9 +1557,13 @@ def build_parser() -> argparse.ArgumentParser:
     img.add_argument("--sha256")
     img.add_argument("--use-previous", action="store_true")
     img.add_argument("--dry-run", action="store_true")
-    cf = sub.add_parser("config", help="troca ssh.host e ssh.port na config do Manager")
-    cf.add_argument("--ssh-host", required=True)
+    cf = sub.add_parser("config", help="troca o endereço SSH ou o projeto na config do "
+                        "Manager")
+    cf.add_argument("--ssh-host")
     cf.add_argument("--ssh-port", type=int)
+    cf.add_argument("--project")
+    cf.add_argument("--allow", action="append", default=[])
+    cf.add_argument("--ignore", action="append", default=[])
     cf.add_argument("--dry-run", action="store_true")
     rs = sub.add_parser("reset-state", help="move o banco e os projetos para fora do estado")
     rs.add_argument("--confirm")

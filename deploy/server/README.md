@@ -437,7 +437,7 @@ diretório do `tsm` (identidade, chave e vínculos) é preservado; as sessões v
 | Imagem | `tsm-host image --use-previous` e `systemctl restart tsm-server`; com migration aplicada, também a cópia do banco (seção "Atualização do servidor") |
 | Units, `tsm-server-cli`, capacidades | `tsm-host install --keep-config --replace-units` com as opções em uso, a partir do commit anterior |
 | Exposição | regras removidas no console, `tsm-host config --ssh-host 127.0.0.1` e `install --keep-config --enable-backup --bind 127.0.0.1` (seção "Exposição") |
-| Endereço SSH ou IPv4 | `tsm-host config` com o valor anterior (a saída de cada `config` mostra o comando que desfaz) e `tls renew` com os IPs anteriores |
+| Endereço SSH, IPv4 ou projeto | `tsm-host config` com o valor anterior (a saída de cada `config` mostra o comando que desfaz) e `tls renew` com os IPs anteriores |
 | Estado | `tsm-host reset-state --confirm /srv/tsm --from /var/lib/tsm-host/reset-<data>` com o serviço parado (seção "Zerar o estado"); estado perdido ou VM nova: seção "Restauração no host" |
 | Client | `install.ps1` do pacote anterior; o diretório do `tsm` é o mesmo |
 | Tudo | seção "Desfazer tudo" |
@@ -487,7 +487,23 @@ sudo tsm-server-cli verify
 ```
 
 O `reset-state` recusa com o serviço ativo e move o banco e os projetos (`manager/` e
-`projects/`) para `/var/lib/tsm-host/reset-<data>/` (só root). Para desfazer, com o serviço
+`projects/`) para `/var/lib/tsm-host/reset-<data>/` (só root).
+
+**Trocar o projeto** (por exemplo, do de teste para o de produção): entre o `reset-state` e
+o `start`, com o serviço parado,
+
+```bash
+sudo python3 -I deploy/server/tsm-host config --project <projeto> [--allow <pasta>/ …] [--ignore <padrão> …] --dry-run
+sudo python3 -I deploy/server/tsm-host config --project <projeto> [--allow <pasta>/ …] [--ignore <padrão> …]
+```
+
+e o `init-project` com o projeto novo depois do `start` (a revisão inicial traz um
+`ts-project.json` com o mesmo `project_id`). `--allow` limita a sincronização a nomes de
+primeiro nível (`data/`, `ts-project.json` sempre entra); `--ignore` acrescenta padrões aos
+ignorados por padrão. A config passa a ter só esse projeto; a lista anterior fica no registro
+e a saída mostra o comando que a devolve. A troca é recusada com o serviço ativo ou com o
+estado de um projeto removido ainda em `/srv/tsm/projects`. Para voltar, com o serviço
+parado: primeiro o `reset-state --from` e depois o `config` com o projeto anterior. Para desfazer, com o serviço
 parado: `tsm-host reset-state --confirm /srv/tsm --from /var/lib/tsm-host/reset-<data>` (o
 estado que estiver no lugar vai para outro `reset-<data>/`). O `uninstall host
 --remove-state` apaga também esses diretórios.

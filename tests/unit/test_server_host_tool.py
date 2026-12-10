@@ -2,7 +2,7 @@
 
 O ``FakeHost`` simula o sistema de arquivos, os pacotes do ``dpkg``, o ``apt``, o
 ``docker`` e o ``systemctl``, e registra cada alteração. Assim, o levantamento só de
-leitura, a instalação do Docker, a do servidor, o build da imagem, a troca do endereço SSH,
+leitura, a instalação do Docker, a do servidor, o build da imagem, a troca do endereço SSH e do projeto,
 o zeramento do estado e a desinstalação são verificados sem root, sem Docker e sem a VM.
 """
 
@@ -21,6 +21,7 @@ import tarfile
 from dataclasses import dataclass, field
 
 import pytest
+from tsm_common.rules import ProjectRules, RulesError
 
 from tests.conftest import REPO_ROOT
 
@@ -1053,6 +1054,134 @@ def test_host_uninstall_keeps_moved_states_unless_removing_the_state():
     assert run(host, *RESET) == 0
     assert run(host, "uninstall", "host", "--remove-state", "--confirm", T.STATE) == 0
     assert target not in host.fs and T.RECORD_DIR not in host.fs
+
+
+# ---------------------------------------------------------------- config --project
+
+
+SWITCH = ("config", "--project", "producao", "--allow", "data/", "--allow", "data-x/",
+          "--ignore", "*.bak")
+
+
+def reset_host() -> FakeHost:
+    """Estado de teste já movido pelo reset-state e serviço parado."""
+    host = state_host()
+    assert run(host, *RESET) == 0
+    host.changes.clear()
+    host.lines.clear()
+    return host
+
+
+def test_config_switches_the_project_after_a_reset():
+    host = reset_host()
+    original = host.read(T.CONFIG)
+    assert run(host, *SWITCH) == 0, output(host)
+    cfg = parsed(host.read(T.CONFIG))
+    assert cfg["projects"] == [{"id": "producao", "rules": {
+        "allow": ["data/", "data-x/"], "ignore": ["*.bak"]}}]
+    assert cfg["ssh"] == json.loads(original)["ssh"]
+    node = host.fs[T.CONFIG]
+    assert (node.uid, node.gid, node.mode) == (0, 19000, 0o640)
+    rules = ProjectRules.from_dict(cfg["projects"][0]["rules"])
+    assert rules.allow == ("data/", "data-x/") and rules.ignore == ("*.bak",)
+    assert json.loads(host.read(T.RECORD))["host"]["projects_previous"] == [{"id": "vm-check"}]
+    text = output(host)
+    assert "projetos: vm-check → producao (allow: data/, data-x/; ignore: *.bak)" in text
+    assert "vale na próxima subida do tsm-server; desfazer: tsm-host config --project " \
+           "vm-check" in text
+    assert "init-project --project producao" in text
+    assert {c[0] for c in host.changes} == {"write"}
+    host.changes.clear()
+    assert run(host, *SWITCH) == 0
+    assert host.unchanged() and "nada a fazer" in output(host)
+    assert run(host, "config", "--project", "vm-check") == 0
+    assert host.read(T.CONFIG) == original
+    text = output(host)
+    assert "desfazer: tsm-host config --project producao --allow data/ --allow data-x/ " \
+           "--ignore '*.bak'" in text
+
+
+def test_config_changes_the_address_and_the_project_together():
+    host = reset_host()
+    assert run(host, "config", "--ssh-host", "147.15.83.232", "--project", "producao") == 0
+    cfg = parsed(host.read(T.CONFIG))
+    assert cfg["ssh"]["host"] == "147.15.83.232" and cfg["projects"] == [{"id": "producao"}]
+    assert "desfazer: tsm-host config --ssh-host 127.0.0.1 --ssh-port 2222 --project " \
+           "vm-check" in output(host)
+
+
+def test_config_reports_a_previous_list_it_cannot_rebuild():
+    host = reset_host()
+    cfg = json.loads(host.read(T.CONFIG))
+    cfg["projects"] = [{"id": "a"}, {"id": "b"}]
+    host.fs[T.CONFIG].data = (json.dumps(cfg, indent=2) + "\n").encode()
+    assert run(host, "config", "--project", "producao") == 0
+    text = output(host)
+    assert "projetos: a, b → producao" in text and "desfazer" not in text
+    assert f"lista anterior de projetos em {T.RECORD}" in text
+    assert json.loads(host.read(T.RECORD))["host"]["projects_previous"] == cfg["projects"]
+
+
+def test_config_project_dry_run_changes_nothing():
+    host = reset_host()
+    assert run(host, *SWITCH, "--dry-run") == 0
+    assert host.unchanged()
+    assert f"[dry-run] gravaria {T.CONFIG}" in output(host)
+
+
+@pytest.mark.parametrize("setup, expected", [
+    (lambda h: h.outputs.update({("systemctl", "is-active"): "active\n"}), "ativo"),
+    (lambda h: h.outputs.update({(T.DOCKER, "container", "inspect"): "true\n"}), "ativo"),
+    (lambda h: h.fs.update({
+        f"{T.STATE}/projects": Node("dir", uid=19000, gid=19000, mode=0o755),
+        f"{T.STATE}/projects/vm-check": Node("dir", uid=19000, gid=19000, mode=0o755)}),
+     "o projeto vm-check tem estado"),
+])
+def test_config_project_refusals_change_nothing(setup, expected):
+    host = reset_host()
+    setup(host)
+    assert run(host, *SWITCH) == 3, output(host)
+    assert expected in output(host)
+    assert host.unchanged()
+
+
+def test_config_keeps_a_project_with_state_when_only_its_rules_change():
+    host = state_host()
+    assert run(host, "config", "--project", "vm-check", "--allow", "data/") == 0, output(host)
+    assert parsed(host.read(T.CONFIG))["projects"] == [
+        {"id": "vm-check", "rules": {"allow": ["data/"], "ignore": []}}]
+
+
+@pytest.mark.parametrize("args", [
+    ("config", "--project", "Producao"),
+    ("config", "--project", "-x"),
+    ("config", "--allow", "data/"),
+    ("config", "--ignore", "*.bak"),
+    ("config", "--ssh-port", "22"),
+    ("config", "--project", "p", "--allow", "data/scripts/"),
+    ("config", "--project", "p", "--ignore", "a,b"),
+])
+def test_config_project_usage_errors(args):
+    host = reset_host()
+    assert run(host, *args) == 2, output(host)
+    assert host.unchanged()
+
+
+@pytest.mark.parametrize("kind, value", [
+    ("allow", "data/"), ("allow", "ts-project.json"), ("allow", "data/scripts/"),
+    ("allow", "./"), ("allow", "../"), ("allow", "dados com espaço/"),
+    ("ignore", "*.bak"), ("ignore", "!keep.lua"), ("ignore", "/build/"), ("ignore", " x"),
+    ("ignore", "a,b"), ("ignore", 'a"b'), ("ignore", "a\\b"), ("ignore", "!"),
+    ("ignore", "/"), ("ignore", "C:/x"), ("ignore", "../x"), ("ignore", "a/../b"),
+    ("ignore", "tab\tx"),
+])
+def test_rules_accepted_by_tsm_host_are_the_ones_the_manager_accepts(kind, value):
+    try:
+        ProjectRules(**{kind: (value,)})
+        manager_ok = True
+    except RulesError:
+        manager_ok = False
+    assert (T.rule_problem(kind, value) is None) == manager_ok
 
 
 # ---------------------------------------------------------------- image
