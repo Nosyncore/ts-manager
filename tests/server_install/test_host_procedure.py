@@ -9,8 +9,9 @@ volumes) e as regras do ``iptables-persistent`` no formato das da imagem da Orac
   ``image`` a partir de um arquivo no formato do ``git archive`` com a árvore de trabalho;
 - a unit sem certificado (recusa e limite de reinícios), ``tsm-server-cli tls init``, a
   subida, a API pela porta publicada, ``init-project`` e ``journalctl -u tsm-server``;
-- backup pela unit, o timer, a troca do endereço SSH na config (``tsm-host config``) e o
-  zeramento do estado de teste (``reset-state``), cada um com a volta, o rollback da imagem,
+- backup pela unit, o timer, a troca do endereço SSH na config (``tsm-host config``), o
+  zeramento do estado de teste (``reset-state``) e a troca do projeto depois dele, cada
+  um com a volta, o rollback da imagem,
   o reload do ``netfilter-persistent`` e o reinício do ``dockerd`` com o serviço de pé;
 - a restauração num host reinstalado (servidor removido com o estado, backup e chave da
   CA guardados fora dele);
@@ -450,6 +451,53 @@ def test_reset_state_starts_a_new_server_and_rolls_back(rehearsal):
     rehearsal.clear_start_limit()
     print(f"\nestado zerado: server_id novo, subida em {world['reset_start_s']} s; volta com "
           "o server_id original")
+
+
+@pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
+def test_project_change_after_reset_and_back(rehearsal):
+    """Troca do projeto de teste por outro, com regras: recusada com o serviço ativo e com o
+    estado do projeto antigo no lugar; depois do reset-state, o projeto novo sobe, recebe a
+    revisão inicial e o verify passa; a volta restaura o projeto e o estado anteriores."""
+    ca = world["ca"]
+    before = rehearsal.server_id(ca)
+    switch = ("config", "--project", "outro", "--allow", "data/")
+    refused = rehearsal.tool(*switch, check=False)
+    assert refused.returncode == 3 and "ativo" in refused.stdout, refused.stdout
+    rehearsal.sh("systemctl stop tsm-server")
+    refused = rehearsal.tool(*switch, check=False)
+    assert refused.returncode == 3 and "o projeto vm-check tem estado" in refused.stdout, \
+        refused.stdout
+    out = rehearsal.tool("reset-state", "--confirm", "/srv/tsm").stdout
+    moved = re.search(r"/var/lib/tsm-host/reset-\d{8}T\d{6}Z", out).group(0)
+    out = rehearsal.tool(*switch).stdout
+    assert "projetos: vm-check → outro (allow: data/)" in out, out
+    assert "desfazer: tsm-host config --project vm-check" in out, out
+    rehearsal.sh("systemctl start tsm-server")
+    wait_until(lambda: rehearsal.health(ca) == 200, 300, 2, "subida com o projeto novo")
+    rehearsal.sh("rm -rf /var/tmp/r2 && cp -a /var/tmp/r1 /var/tmp/r2")
+    project = json.dumps({"project_id": "outro", "version": 1}, indent=2) + "\n"
+    rehearsal.sh("cat > /var/tmp/r2/ts-project.json", input=project)
+    assert "outro: r1" in rehearsal.sh(
+        "tsm-server-cli init-project --project outro --from /var/tmp/r2").stdout
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    cfg = json.loads(rehearsal.sh("docker exec tsm-server cat /srv/ts/etc/manager.json").stdout)
+    assert cfg["projects"] == [{"id": "outro", "rules": {"allow": ["data/"], "ignore": []}}]
+
+    rehearsal.sh("systemctl stop tsm-server")
+    # a volta na ordem inversa: com o estado do projeto novo no lugar, a troca é recusada
+    refused = rehearsal.tool("config", "--project", "vm-check", check=False)
+    assert refused.returncode == 3 and "o projeto outro tem estado" in refused.stdout, \
+        refused.stdout
+    time.sleep(1)  # outro segundo: o diretório do estado recém-criado tem outro nome
+    rehearsal.tool("reset-state", "--confirm", "/srv/tsm", "--from", moved)
+    rehearsal.tool("config", "--project", "vm-check")
+    rehearsal.sh("systemctl start tsm-server")
+    wait_until(lambda: rehearsal.health(ca) == 200, 300, 2, "subida com o projeto de volta")
+    assert rehearsal.server_id(ca) == before
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    rehearsal.sh("rm -rf /var/tmp/r2")
+    rehearsal.clear_start_limit()
+    print("\nprojeto trocado depois do reset-state e de volta, com o server_id original")
 
 
 @pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
