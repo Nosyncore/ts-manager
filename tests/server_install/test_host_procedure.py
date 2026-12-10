@@ -12,6 +12,8 @@ volumes) e as regras do ``iptables-persistent`` no formato das da imagem da Orac
 - backup pela unit, o timer, a troca do endereço SSH na config (``tsm-host config``) e o
   zeramento do estado de teste (``reset-state``), cada um com a volta, o rollback da imagem,
   o reload do ``netfilter-persistent`` e o reinício do ``dockerd`` com o serviço de pé;
+- a restauração num host reinstalado (servidor removido com o estado, backup e chave da
+  CA guardados fora dele);
 - os dois ``uninstall`` e o ``check`` final igual à linha de base nos itens do procedimento.
 
 Com ``TSM_HOST_REHEARSAL_KEEP=1``, o contêiner fica de pé depois da subida (sem os
@@ -502,6 +504,60 @@ def test_netfilter_reload_and_docker_restart(rehearsal):
     world["docker_restart_kept"] = same
     print(f"reinício do dockerd: API de volta em {world['docker_restart_s']} s ({restarts}; "
           f"contêiner {'mantido' if same else 'recriado'})")
+
+
+@pytest.mark.skipif(KEEP, reason="ensaio mantido de pé")
+def test_restore_on_a_reinstalled_host(rehearsal):
+    """Perda do host: backup e chave da CA guardados fora de ``/srv/tsm``, servidor removido
+    com o estado, instalação e imagem de novo, ``/srv/tsm`` esvaziado, ``restore``, chave da
+    CA de volta e subida com o mesmo ``server_id``, certificado e chave de host SSH."""
+    ca = world["ca"]
+    port = str(rehearsal.ports[2222])
+    before = rehearsal.server_id(ca)
+    identity = ("sha256sum /srv/tsm/tls/ca.crt /srv/tsm/tls/server.crt "
+                "/srv/tsm/ssh/ssh_host_ed25519_key.pub | cut -d' ' -f1")
+    keys = rehearsal.sh(identity).stdout
+    rehearsal.sh("systemctl start tsm-backup.service")
+    name = rehearsal.sh("ls -t /srv/tsm/backups | grep '[.]tar$' | head -1").stdout.strip()
+    rehearsal.sh("mkdir -m 700 /var/tmp/copia && cp -p /srv/tsm/backups/" + name
+                 + " /srv/tsm/backups/" + name + ".sha256 /srv/tsm/tls/ca/ca.key /var/tmp/copia/")
+
+    rehearsal.sh("systemctl stop tsm-server")
+    out = rehearsal.tool("uninstall", "host", "--remove-state", "--confirm", "/srv/tsm").stdout
+    assert "servidor removido" in out, out
+    assert rehearsal.sh("test -e /srv/tsm", check=False).returncode == 1
+
+    start = time.monotonic()
+    rehearsal.tool("install", "--ssh-host", "127.0.0.1", "--ssh-port", port, "--project",
+                   PROJECT, "--bind", "0.0.0.0", "--allow-arch")
+    rehearsal.tool("image", "/var/tmp/tsm.tar", "--sha256", world["digest"])
+    archive = "/var/tmp/copia/" + name
+    refused = rehearsal.sh(f"tsm-server-cli restore {archive}", check=False)
+    assert refused.returncode == 3 and "não está vazio" in refused.stderr, refused
+    # a config do install é a de um servidor novo: a do backup entra no lugar dela
+    rehearsal.sh("rm /srv/tsm/etc/manager.json && rmdir /srv/tsm/etc")
+    checked = rehearsal.sh(f"tsm-server-cli restore {archive} --check").stdout
+    assert f"server_id {before}" in checked and "nada gravado (--check)" in checked, checked
+    out = rehearsal.sh(f"tsm-server-cli restore {archive}").stdout
+    assert f"server_id {before}" in out and "restaurado em /srv/ts" in out, out
+    rehearsal.sh("install -d -m 700 -o root -g root /srv/tsm/tls/ca && install -m 600 -o root "
+                 "-g root /var/tmp/copia/ca.key /srv/tsm/tls/ca/ca.key")
+    assert "backup diário ligado" in rehearsal.tool(
+        "install", "--keep-config", "--enable-backup", "--bind", "0.0.0.0", "--allow-arch").stdout
+    stat = rehearsal.sh("stat -c '%n %u:%g %a' /srv/tsm /srv/tsm/etc/manager.json "
+                        "/srv/tsm/tls/ca/ca.key").stdout.split("\n")
+    assert stat[:3] == ["/srv/tsm 0:0 755", "/srv/tsm/etc/manager.json 0:19000 640",
+                        "/srv/tsm/tls/ca/ca.key 0:0 600"], stat
+    rehearsal.sh("systemctl reset-failed tsm-server && systemctl start tsm-server")
+    wait_until(lambda: rehearsal.health(ca) == 200, 300, 2, "subida depois da restauração")
+    world["restore_s"] = round(time.monotonic() - start)
+    assert rehearsal.server_id(ca) == before
+    assert rehearsal.sh(identity).stdout == keys
+    assert "verify: ok" in rehearsal.sh("tsm-server-cli verify").stdout
+    assert rehearsal.active("tsm-backup.timer") == "active"
+    rehearsal.sh("rm -rf /var/tmp/copia")
+    rehearsal.clear_start_limit()
+    print(f"\nhost reinstalado e restaurado em {world['restore_s']} s, mesmo server_id")
 
 
 # ---------------------------------------------------------------- desinstalação
